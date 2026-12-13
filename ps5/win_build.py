@@ -20,7 +20,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TITLE_ID = "PPSA93339"
-VERSION = "3.2.0"
+VERSION = "3.3.0"
 EXEFS_SHA256 = {
     "main": "2591fb99008d0814f8056c3f36b36790048ed857ff0ae2bb3a4c1e37b960a4de",
     "main.npdm": "94c154d83cbaca00d092958cc2b3a0494d7308fe49de8cb33ece7e9e67303ea7",
@@ -90,6 +90,15 @@ def mem_gb():
         ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
         return m.ullTotalPhys // (1 << 30)
     return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1 << 30)
+
+
+def loading_icon(romfs, assets, env, append=False):
+    """(LOADICON2) the game's Triforce loading icon for the minimal start-up screen (RX_VK_MINIMAL_LOADSCREEN=1), from the
+    extracted romfs into work/assets/loading_icon.bin; none: that screen black alone"""
+    with open(os.path.join(ROOT, "work", "logs", "loading_icon.log"), "a" if append else "w", newline="\n") as f:
+        r = subprocess.run([sys.executable, "-I", "-X", "utf8", "nx2/loading_icon.py", "--romfs", romfs, "--out",
+                            os.path.join(assets, "loading_icon.bin")], stdout=f, stderr=subprocess.STDOUT, env=env)
+    note("loading icon made" if r.returncode == 0 else "warning: the loading icon was not made (the log: work/logs/loading_icon.log)")
 
 
 def main():
@@ -257,9 +266,23 @@ def main():
         else:
             rmtree(os.path.join(assets, "prompts"))
             note("warning: the button prompts were not made (the log: work/logs/prompts.log)")
+        loading_icon(romfs, assets, env)   # (LOADICON2)
         rmtree(romfs)
         with open(adone, "w") as f:
             f.write(mark + "\n")
+    if not os.path.isfile(os.path.join(assets, "loading_icon.bin")):   # (LOADICON2: assets made before it: its two files alone)
+        extract = os.path.join(ROOT, "work", "icon-extract")
+        rmtree(extract)
+        with open(os.path.join(ROOT, "work", "logs", "loading_icon.log"), "w", newline="\n") as f:
+            r = subprocess.run([python, "-I", "-u", "-X", "utf8", "nx2/nup.py", game, "--only", "romfs", "--extract", extract,
+                                "--romfs-parts", "Pack/ZsDic.pack.zs,UI/Layout2Archive/Common.Product.100.Nin_Ounce_NVN2.bntx.zs"],
+                               stdout=f, stderr=subprocess.STDOUT, env=env)
+        found = next((os.path.join(b, "romfs") for b, d, _ in os.walk(extract) if "romfs" in d), None) if r.returncode == 0 else None
+        if found:
+            loading_icon(found, assets, env, append=True)
+        else:
+            note("warning: the loading icon was not made (the log: work/logs/loading_icon.log)")
+        rmtree(extract)
 
     step("the title: the game, the runtime and the renderer compiled and linked (30 to 90 minutes the first time)")
     tenv = dict(env, PS5_VK_PGO=os.environ.get("PS5_VK_PGO") or os.path.join(ROOT, "ps5", "profiles", "vk.profdata"),
@@ -306,9 +329,16 @@ def main():
     rmtree(os.path.join(title, "framegen"))
     if os.path.isdir(os.path.join(assets, "prompts")):
         shutil.copytree(os.path.join(assets, "prompts"), os.path.join(title, "prompts"))
+    if os.path.exists(os.path.join(title, "loading_icon.bin")):
+        os.remove(os.path.join(title, "loading_icon.bin"))
+    if os.path.isfile(os.path.join(assets, "loading_icon.bin")):   # (LOADICON2)
+        shutil.copyfile(os.path.join(assets, "loading_icon.bin"), os.path.join(title, "loading_icon.bin"))
     else:
         note("no button prompts (see work/logs/prompts.log): the game shows the Switch's")
     shutil.copytree(os.path.join(ROOT, "title", "mods"), os.path.join(title, "mods"))
+    rmtree(os.path.join(title, "fonts"))   # (CJK1: Noto Sans CJK for the menu in Japanese, Korean and Chinese; OFL)
+    if os.path.isdir(os.path.join(ROOT, "title", "fonts")):
+        shutil.copytree(os.path.join(ROOT, "title", "fonts"), os.path.join(title, "fonts"))
     for f in ("longshot_options.ini", "longshot_env.txt"):
         shutil.copyfile(os.path.join(ROOT, "title", f), os.path.join(title, f))
     if a.out:

@@ -34,7 +34,7 @@
 #define DEC_MAGIC 0x43454456u      /* 'VDEC' */
 #define PREF_MAGIC 0x46455250u     /* 'PREF' */
 #define MAX_SLOTS 16
-#define MAX_QUEUE 8
+#define MAX_QUEUE 16   /* (VAHEAD1: 8 before; the pictures decoded ahead and what the stream's end lets out after them) */
 /* (longshot) The decoder's input limit. The console's decoder takes only so much compressed data at a time: a submission
    it has no room for fails with RESULT_INPUT_FULL (module 111 is Codec in switchbrew's table of error codes; the game takes
    this description as "not now": it keeps the data, goes on with its pictures and submits again later), and its
@@ -150,6 +150,16 @@ typedef struct {
     int64_t gaps[2][4];              /* (HOS_VIDEO_LOG) those times, the movie's first 5 s and after: under 20 ms, 20-50, 50-90, over */
     uint32_t movie_no;               /* (MS1) the movie's number for hos_video_movie_picture, 0 until its first picture goes out */
     SRWLOCK lock;
+    /* (2026-12-13, VAHEAD1) the decoding thread (dec_worker): NULL, decoding in the acquire as before. cv: the worker and
+       the acquire wake each other; decoding: a submission out of the list and in the decoder now (d->lock let go meanwhile);
+       gen: bumped by a Flush or Stop, a decode begun before it is thrown away; stage: where queue_frame puts that decode's
+       pictures, taken into the queue under the lock after it */
+    HANDLE worker;
+    CONDITION_VARIABLE cv;
+    int quit, decoding, ahead;
+    uint32_t gen;
+    Picture *stage;
+    int nstage;
 } Dec;
 
 /* (2026-12-10, MS1) The newest picture a decoder handed out, for the cutscene count's catch-up (hos_movie_frames,
@@ -377,6 +387,7 @@ static void dec_init_sized(Ctx *c, enum AVCodecID id, const char *what, int w, i
     if (!codec) codec = avcodec_find_decoder(id);
     Dec *d = (Dec *)calloc(1, sizeof *d);
     InitializeSRWLock(&d->lock);
+    InitializeConditionVariable(&d->cv);   /* (VAHEAD1) */
     if (codec) {
         d->ctx = avcodec_alloc_context3(codec);
         d->ctx->thread_count = id == AV_CODEC_ID_AV1 ? 8 : 4;   /* (1080p AV1 in software) */
@@ -480,9 +491,20 @@ static void pending_free(Dec *d) {
 }
 static void movie_report(Dec *d);
 static void ready_event_give_back(uint64_t event);
+static void worker_hold(Dec *d);   /* (VAHEAD1) */
 static void dec_finalize(Ctx *c) {
     Dec *d = (Dec *)host_of(ARG(0), DEC_MAGIC);
     if (!d) return;
+    if (d->worker) {   /* (VAHEAD1: the worker's decode ended, the thread gone, before the decoder is) */
+        AcquireSRWLockExclusive(&d->lock);
+        worker_hold(d);
+        d->quit = 1;
+        WakeAllConditionVariable(&d->cv);
+        ReleaseSRWLockExclusive(&d->lock);
+        WaitForSingleObject(d->worker, INFINITE);
+        CloseHandle(d->worker);
+        d->worker = NULL;
+    }
     movie_report(d);
     pending_free(d);
     ready_event_give_back(d->ready);
@@ -494,6 +516,15 @@ static void dec_finalize(Ctx *c) {
     av_frame_free(&d->frame);
     free(d);
     set_host(ARG(0), DEC_MAGIC, NULL);
+}
+/* a picture into the queue (d->lock held); the oldest let go when it is full */
+static void queue_push(Dec *d, Picture p) {
+    if (d->qn == MAX_QUEUE) {
+        picture_free(&d->queue[d->qhead]);
+        d->qhead = (d->qhead + 1) % MAX_QUEUE, d->qn--;
+    }
+    d->queue[(d->qhead + d->qn) % MAX_QUEUE] = p;
+    d->qn++;
 }
 /* a decoded frame into the queue as NV12, deferring RGBA to pool_rgba() unless eager conversion is forced */
 static void queue_frame(Dec *d, const AVFrame *f) {
@@ -554,12 +585,12 @@ static void queue_frame(Dec *d, const AVFrame *f) {
     } else {
         memset(p.nv12, 0, nv12_size);
     }
-    if (d->qn == MAX_QUEUE) {
-        picture_free(&d->queue[d->qhead]);
-        d->qhead = (d->qhead + 1) % MAX_QUEUE, d->qn--;
+    if (d->stage) {   /* (VAHEAD1: the worker's decode, d->lock not held: queued by dec_worker after it) */
+        if (d->nstage < MAX_QUEUE) d->stage[d->nstage++] = p;
+        else picture_free(&p);
+        return;
     }
-    d->queue[(d->qhead + d->qn) % MAX_QUEUE] = p;
-    d->qn++;
+    queue_push(d, p);
 }
 static void mf_picture(void *user, const uint8_t *y, const uint8_t *uv, int w, int h, int stride, int64_t pts) {
     AVFrame f;
@@ -630,6 +661,110 @@ static void decode_next(Dec *d) {
         free(n);
     }
 }
+/* ---- (2026-12-13, VAHEAD1) pictures decoded ahead, on a thread of the decoder's own ----
+   The pictures were decoded in the acquire, on the game's movie thread, one submission when the queue was empty: a picture
+   that takes long to decode (a cut to a new shot, a wide fast pan) held that thread as long, and the movie stopped on it.
+   The title screen's ride across Hyrule Field stuttered at the same places every time (titlescreen.log: every present on
+   time, ~2 draws a frame; the movie was what waited). Now a thread decodes while fewer than HOS_VIDEO_AHEAD pictures (8,
+   ~133 ms of OoT's 60 fps movies) wait, so a slow one is absorbed by those, and the acquire only takes one. (4 at first:
+   titlescreen2.log, the title movie at 60 fps, 2.7 ms a picture but the worst 93 ms, more than 4 pictures' 67 ms) The decoder is used
+   with d->lock let go (decoding set): a Flush, Stop or Finalize waits for that decode to end first. HOS_VIDEO_AHEAD=0: in
+   the acquire, as before */
+static int video_ahead(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("HOS_VIDEO_AHEAD");
+        n = e && *e ? atoi(e) : 8;
+        if (n < 0) n = 0;
+        if (n > MAX_QUEUE / 2) n = MAX_QUEUE / 2;
+    }
+    return n;
+}
+/* one submission decoded by the worker: taken under d->lock, decoded without it, its pictures queued under it again */
+static void worker_decode_one(Dec *d) {
+    Pending *n = d->phead;
+    d->phead = n->next;
+    if (!d->phead) d->ptail = NULL;
+    if (d->npending > 0) d->npending--;
+    const int picture = n->pkt != NULL;
+    if (n->pkt) {
+        if (!d->decoded++) d->first_pts = n->pkt->pts;
+        d->end_pts = n->pkt->pts;
+    }
+    const uint32_t gen = d->gen;
+    Picture stage[MAX_QUEUE];
+    d->stage = stage, d->nstage = 0;
+    d->decoding = 1;
+    ReleaseSRWLockExclusive(&d->lock);
+    const int64_t t0 = hos_now_ns();
+    if (d->mf) {
+        if (n->pkt) d->av1->decode(d->mf, n->pkt->data, (size_t)n->pkt->size, n->pkt->pts, mf_picture, d);
+        else d->av1->decode(d->mf, NULL, 0, 0, mf_picture, d);
+    } else if (n->pkt) {
+        if (avcodec_send_packet(d->ctx, n->pkt) == AVERROR(EAGAIN)) {
+            drain(d);
+            avcodec_send_packet(d->ctx, n->pkt);
+        }
+        drain(d);
+    } else {
+        avcodec_send_packet(d->ctx, NULL);
+        drain(d);
+        avcodec_flush_buffers(d->ctx);   /* (a stream after it starts again) */
+    }
+    const int64_t ns = hos_now_ns() - t0;
+    AcquireSRWLockExclusive(&d->lock);
+    d->stage = NULL;
+    if (gen == d->gen) {
+        for (int i = 0; i < d->nstage; i++) queue_push(d, stage[i]);
+        if (picture) {
+            d->eos = 0;
+        } else {
+            d->eos = 1;
+            d->log_submits = 8;
+            if (d->qn) d->queue[(d->qhead + d->qn - 1) % MAX_QUEUE].last = 1;
+        }
+        d->decode_ns += ns;
+        if (ns > d->decode_worst_ns) d->decode_worst_ns = ns;
+        if (picture) d->recent_ns = d->recent_ns ? (d->recent_ns * 7 + ns) / 8 : ns;
+    } else {
+        for (int i = 0; i < d->nstage; i++) picture_free(&stage[i]);
+    }
+    d->nstage = 0;
+    d->decoding = 0;
+    av_packet_free(&n->pkt);
+    free(n);
+    input_room(d);
+    WakeAllConditionVariable(&d->cv);
+}
+static DWORD WINAPI dec_worker(LPVOID arg) {
+    Dec *d = (Dec *)arg;
+    AcquireSRWLockExclusive(&d->lock);
+    for (;;) {
+        while (!d->quit && !(d->phead && (d->qn < d->ahead || !d->phead->pkt)))
+            SleepConditionVariableSRW(&d->cv, &d->lock, INFINITE, 0);
+        if (d->quit) break;
+        worker_decode_one(d);
+    }
+    ReleaseSRWLockExclusive(&d->lock);
+    return 0;
+}
+/* (d->lock held) the worker started at the first submission, once */
+static void worker_start(Dec *d) {
+    if (d->worker || !(d->ctx || d->mf) || !video_ahead()) return;
+    d->ahead = video_ahead();
+    d->worker = CreateThread(NULL, 1u << 20, dec_worker, d, 0, NULL);
+    static int told;
+    if (!told++)
+        hos_log("video: pictures decoded ahead on a thread of their own, up to %d (VAHEAD1, HOS_VIDEO_AHEAD=0: in the acquire)%s",
+                d->ahead, d->worker ? "" : ": the thread was not made, in the acquire as before");
+}
+/* (d->lock held) a Flush, Stop or Finalize: a decode under way thrown away and waited for, the decoder then the caller's */
+static void worker_hold(Dec *d) {
+    if (!d->worker) return;
+    d->gen++;
+    while (d->decoding) SleepConditionVariableSRW(&d->cv, &d->lock, INFINITE, 0);
+}
+
 /* (longshot, issue 2316) one line when a movie stops: its decoder, the time it took for each submission against the time
    between the movie's pictures, and the pictures the catch-up skipped. A decoder slower than the movie leaves the picture
    behind the sound, whatever the catch-up does: the line says which it was in a report's longshot_log.txt */
@@ -771,6 +906,8 @@ static void dec_submit(Ctx *c) {
     d->submits++;
     d->stopped = 0;   /* (longshot: pictures are coming again: dec_acquire waits for one as before) */
     if (ARG(5) & 1) pending_push(d, NULL);
+    worker_start(d);   /* (VAHEAD1) */
+    if (d->worker) WakeAllConditionVariable(&d->cv);
     const int logged_one = d->log_submits > 0;
     if (logged_one) d->log_submits--;
     if (video_log() && (d->submits <= 8 || (ARG(5) & 1) || logged_one))
@@ -789,6 +926,7 @@ static void dec_flush(Ctx *c, const char *what) {
                     (long long)d->acquires, d->qn, d->eos ? "at the end" : d->phead ? "submissions left" : "none left",
                     (unsigned long long)c->x[30]);
         d->log_submits = 8;
+        worker_hold(d);   /* (VAHEAD1: its decode ended first, thrown away) */
         movie_report(d);
         if (d->ctx) avcodec_flush_buffers(d->ctx);
         else d->av1->flush(d->mf);
@@ -828,7 +966,7 @@ static void dec_acquire(Ctx *c) {
        holding the lock could stall a thread that holds a core and waits for the lock (dec_submit) */
     const int away = hos_vcore_away();
     AcquireSRWLockExclusive(&d->lock);
-    decode_pending(d);
+    if (!d->worker) decode_pending(d);   /* (VAHEAD1: with the worker, it decodes; the acquire only takes) */
     /* (longshot) The wait is for a picture another thread's submission is about to bring. It was 50 tries of a
        2 ms sleep, and such a sleep takes 4-5 ms: 245-257 ms, on the thread a movie's end joins (title to game: the game's main
        thread in hos_thread_join for a frame of ~250 ms, every start). Now by the clock, ~100 ms, and none after a Stop or a Flush
@@ -838,6 +976,10 @@ static void dec_acquire(Ctx *c) {
     if (by_tries < 0) by_tries = env_on("HOS_VIDEO_ACQUIRE_TRIES");
     const int64_t wait_until = hos_now_ns() + 100000000;
     for (int tries = 0; !d->qn && !d->eos && (by_tries ? tries < 50 : !d->stopped && hos_now_ns() < wait_until); tries++) {
+        if (d->worker) {   /* (VAHEAD1: woken when it queues one) */
+            SleepConditionVariableSRW(&d->cv, &d->lock, 2, 0);
+            continue;
+        }
         ReleaseSRWLockExclusive(&d->lock);
         hos_sleep_ns(2000000);
         AcquireSRWLockExclusive(&d->lock);
@@ -856,7 +998,7 @@ static void dec_acquire(Ctx *c) {
     if (!d->qn) {   /* (nothing decoded: the buffer's last picture again; after the last submission, as the last) */
         d->busy[slot] = 1;
         if (d->eos) d->slot_last[slot] = 1, d->slot_pts[slot] = d->last_pts;   /* (the end at the last picture's time) */
-        const int idle = !d->eos && !d->phead;   /* (nothing will come into this buffer: its sync is not reached) */
+        const int idle = !d->eos && !d->phead && !d->decoding;   /* (nothing will come into this buffer: its sync is not reached) */
         if (idle && ARG(1))
             G64(ARG(1)) = SYNC_IDLE_TAG | ((uint64_t)InterlockedCompareExchange64(&submissions, 0, 0) & SYNC_IDLE_MASK);
         if (video_log()) hos_log("video: acquire %lld: nothing decoded%s, buffer %d again", (long long)d->acquires,
@@ -888,7 +1030,7 @@ static void dec_acquire(Ctx *c) {
             const int64_t due = d->clock_pts + (now - d->clock_ns);
             if (d->queue[d->qhead].pts + late >= due) break;
             if (d->qn < 2) {
-                if (!d->phead) break;
+                if (!d->phead || d->worker) break;   /* (VAHEAD1: only what the worker decoded is skipped) */
                 const int64_t spacing = d->decoded > 1 ? (d->end_pts - d->first_pts) / (d->decoded - 1) : 0;
                 if (spacing > 0 && (d->recent_ns > spacing || hos_now_ns() - now >= spacing)) break;
                 decode_next(d);
@@ -963,6 +1105,7 @@ static void dec_acquire(Ctx *c) {
     picture_free(p);
     d->qhead = (d->qhead + 1) % MAX_QUEUE, d->qn--;
     input_room(d);   /* (longshot: a picture taken, the skipped ones gone: the game may submit again) */
+    if (d->worker) WakeAllConditionVariable(&d->cv);   /* (VAHEAD1: room to decode ahead again) */
     ReleaseSRWLockExclusive(&d->lock);
     if (away) hos_vcore_back();
     if (ARG(0)) G32(ARG(0)) = (uint32_t)slot;

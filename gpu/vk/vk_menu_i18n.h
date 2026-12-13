@@ -17,6 +17,7 @@ int plural(int n);
 /// The Menu language row's choices: 0 Auto, then each of menu_i18n::kLangs by its own name
 int lang_count();
 const char* lang_name(int index);
+const char* lang_code_at(int index);   // (its code)
 /// The language the game runs in, e.g. "pt-BR", read once as host/nn_applet.c reads it: HOS_LANGUAGE over language.txt (its
 /// first line that is not blank or a comment and names a language the game has), any case, "en-US" when neither does. The
 /// menu's Auto follows it until the next start

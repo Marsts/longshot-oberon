@@ -2115,9 +2115,18 @@ bool temporal_scene_size(uint32_t width, uint32_t height) {
 MkwVkJitter temporal_jitter_sample() {
     static const bool off = env_switch("RX_VK_DLSS_JITTER") == 0;
     static const bool fsr3_off = env_switch("RX_VK_FSR_JITTER") == 0;   // (longshot: FSR 3.1's own switch, on the chain too)
+    const int mode = temporal_mode();
+    if (off || (mode == ur::FSR3 && fsr3_off)) return {};
+    return temporal_scene_sample();
+}
+
+/// (2026-12-13, RJIT1) the chain's sample whether the host jitters or not (RX_VK_DLSS_JITTER=0, RX_VK_FSR_JITTER=0): the scene's
+/// size while a temporal upscaler draws. The reactive mask found its scene by the jitter's size, so with RX_VK_FSR_JITTER=0
+/// (shipped since 3.3.0) it never ran and the rain was gone again while the camera held still
+MkwVkJitter temporal_scene_sample() {
     State& s = st();
     const int mode = temporal_mode();
-    if (off || mode == ur::GAME || (mode == ur::FSR3 && fsr3_off)) return {};
+    if (mode == ur::GAME) return {};
     const uint64_t last = s.last_frame.load(std::memory_order_relaxed);
     if (s.engines[slot_of(mode)].failed.load(std::memory_order_relaxed) || !last) return {};
     return s.jitter.read(texture_frame_no());

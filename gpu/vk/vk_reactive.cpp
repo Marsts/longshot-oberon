@@ -199,6 +199,12 @@ void dispatch_mask_locked(VkCommandBuffer cmd, State& s, VkImageView now_view, V
     static const float scale = env_float("RX_VK_REACTIVE_SCALE", 1.0f, 0.0f, 64.0f);
     static const float limit = env_float("RX_VK_REACTIVE_MAX", 0.9f, 0.0f, 1.0f);
     static const float threshold = env_float("RX_VK_REACTIVE_THRESH", 0.008f, 0.0f, 0.5f);
+    // (2026-12-13, REACTIVE5) the thin-streak boost (reactive_mask.comp), in the flags' high half: a shader made before it
+    // reads none of it and masks as before. RX_VK_REACTIVE_DETAIL=0: none. Default 30 (was 6): a streak changes its pixel by
+    // ~0.02 past the threshold, so 6-10 left the mask at 0.1-0.2 and FSR still averaged the rain away at times; tested on the
+    // console at 30 (2026-12-13): rain holds, no warping. RX_VK_REACTIVE_MAX still caps it at 0.9
+    static const float detail = env_float("RX_VK_REACTIVE_DETAIL", 30.0f, 0.0f, 64.0f);
+    if (!(flags & 4)) flags |= (int32_t)((uint32_t)(detail * 256.0f + 0.5f) << 16);
     struct {
         int32_t size[2];
         float scale, limit;

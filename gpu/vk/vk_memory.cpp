@@ -1971,6 +1971,15 @@ void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_
 bool memory_writeback_ever(uint64_t guest, uint64_t size) {
     return size && wb_ever.any(guest >> kPageShift, (guest + size - 1) >> kPageShift);
 }
+/// (2026-12-12, Longshot #2899, RX_VK_WB_LEARN_FAST) memory_writeback_value and texture_gpu_written_in (vk_texture.cpp) look at
+/// the never-taken-off marks first, without a lock: a range none of whose pages were ever noted has nothing their locked look
+/// would find (the marks are set under the same lock before what they stand for, page_marks.h; a page past the marks is never
+/// noted either: WbPages keeps none). The invalidates that miss invalidate_quick take the lock only where there is something.
+/// RX_VK_WB_LEARN_FAST=0: the locks every time, as before
+static bool wb_learn_fast_on() {
+    static const bool on = [] { const char* e = getenv("RX_VK_WB_LEARN_FAST"); return !(e && env_value_off(e)); }();
+    return on;
+}
 /// The newest write-back value of the range's pages (0: none; *ever: whether any page was ever written back). With part
 /// and whole: *part is the newest part that wrote any of them back from a mirror (0: none), *whole the newest value among
 /// the pages with no part (written in place: their whole submission is what a read waits for; 0: none)
@@ -1980,6 +1989,7 @@ uint64_t memory_writeback_value(uint64_t guest, uint64_t size, bool* ever, uint6
     if (part) *part = 0;
     if (whole) *whole = 0;
     if (!size) return 0;
+    if (wb_learn_fast_on() && !memory_writeback_ever(guest, size)) return 0;   // (#2899: never written back there, above)
     std::lock_guard lk(wb_pages_mu);
     if (wb_pages.empty()) return 0;
     const uint64_t first = guest >> kPageShift, last = (guest + size - 1) >> kPageShift;

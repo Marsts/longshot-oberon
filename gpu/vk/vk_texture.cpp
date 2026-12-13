@@ -3496,12 +3496,12 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
 #ifdef __PROSPERO__
         // (base PS5) at most 1536: RX_VK_TEX_MAX_DIM=2048 took the whole console down (2026-11-18). With BC1/BC7,
         // SIEVE, and RX_VK_DEAD_IMPORTS (250.log: 869-2205 MB free), 1536 safely unlocks the two 1365x1365x90 terrain
-        // material arrays (+237 MB total, loaded once and resident) while still blocking 2048+. Default remains 1024
-        // when unset; title/longshot_env.txt opts into 1536.
+        // material arrays (+237 MB total, loaded once and resident) while still blocking 2048+. (2026-12-13) 1536 is
+        // the default now, unset too: a console whose env file lacked the line ran at 1024 unnoticed. 1024 still by setting it.
         static const uint32_t max_dim = [] {
-            const uint32_t want = dim_env ? (uint32_t)atoi(dim_env) : 1024u;
+            const uint32_t want = dim_env ? (uint32_t)atoi(dim_env) : 1536u;
             if (want > 1536u) logf("vk: RX_VK_TEX_MAX_DIM=%u is over the console's 1536: 1536 used", want);
-            return std::min(want ? want : 1024u, 1536u);
+            return std::min(want ? want : 1536u, 1536u);
         }();
 #else
         const uint32_t max_dim = dim_env ? (uint32_t)atoi(dim_env) : small_mips ? 1024 : 2048;
@@ -5472,6 +5472,11 @@ void texture_describe_written(uint64_t lo, uint64_t size, std::string& out) {
 }
 
 bool texture_gpu_written_in(uint64_t lo, uint64_t size) {
+    // (2026-12-12, Longshot #2899, RX_VK_WB_LEARN_FAST: vk_memory.cpp) every listed texture's pages are marked in vw_ever under
+    // vw_mu before it is listed, and never taken off: none marked there, none listed there (texture_gpu_written_ever, below). A
+    // size of 0 still takes the list (it can find a texture around lo), and ranges past the marks always do
+    static const bool fast = [] { const char* e = getenv("RX_VK_WB_LEARN_FAST"); return !(e && env_value_off(e)); }();
+    if (fast && size && !texture_gpu_written_ever(lo, size)) return false;
     const uint64_t hi = lo + size;
     std::lock_guard lk(vw_mu);
     for (auto it = vw.lower_bound(lo > kFlushMax ? lo - kFlushMax : 0); it != vw.end() && it->first < hi; ++it)

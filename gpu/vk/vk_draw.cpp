@@ -7685,9 +7685,66 @@ void clear_after_draws(VkCommandBuffer cmd) {
 /// break of the pass. The scene is the B10G11R11 target with a depth of the size the upscaler last took, as its jitter is
 /// given (temporal_jitter_size, fsr3_inputs::jitter_size: 0 while neither draws). Not while AMD FSR 4 or Intel XeSS draws on
 /// the frame chain: neither is given a mask, so nothing is copied for it
+// (2026-12-13, RTRACE1, diagnostics) RX_VK_REACTIVE_TRACE=<seconds>: every that many seconds, one frame's draws as the reactive
+// mask sees them, in order, a line for each run of alike draws: what the mask takes each for (T transparent, S screen-space
+// blend, O opaque, N nothing), whether it was the scene's target (the upscaler's input size, a depth target bound) or another
+// (its size and format), depth test and write, the blend factors and equations (NVN's numbers) and the program. To find how
+// an effect the mask misses (the graveyard's rain) is drawn
+struct ReactiveTrace {
+    uint64_t frame = ~0ull, next_at = 0;
+    bool on = false;
+    int lines = 0, n = 0;
+    char last[200] = "";
+    uint64_t sig = 0;
+};
+static void reactive_trace(const Program& p, const NvnState& s, const Targets& at, bool scene_size) {
+    static const int every = getenv("RX_VK_REACTIVE_TRACE") ? atoi(getenv("RX_VK_REACTIVE_TRACE")) : 0;
+    if (every <= 0) return;
+    static ReactiveTrace t;
+    const uint64_t now = texture_frame_no();
+    if (now != t.frame) {   // (a new frame: the last one's open line out, and whether this one is traced)
+        if (t.on && t.n) logf("vk: reactive trace: %s x%d", t.last, t.n);
+        if (t.on) logf("vk: reactive trace: frame %llu ends (%d lines)", (unsigned long long)t.frame, t.lines);
+        t.frame = now, t.n = 0, t.sig = 0, t.lines = 0;
+        const uint64_t ms = (uint64_t)(prof_now() / 1000000);
+        t.on = ms >= t.next_at;
+        if (t.on) {
+            t.next_at = ms + (uint64_t)every * 1000;
+            logf("vk: reactive trace: frame %llu begins (kind scene/other depth-test depth-write blend[src dst eq | src dst eq] prog)",
+                 (unsigned long long)now);
+        }
+    }
+    if (!t.on || t.lines > 400) return;
+    const bool written = target_write_mask(p, s, 0) != 0, blend = (s.color.blend_en & 1) != 0;
+    const reactive_policy::Draw kind = reactive_policy::classify(written, blend, s.ds.dt != 0, s.ds.dw != 0);
+    const char k = kind == reactive_policy::kTransparent ? 'T' : kind == reactive_policy::kScreenBlend ? 'S'
+                 : kind == reactive_policy::kOpaque ? 'O' : 'N';
+    const nvn_blend_st& b = s.blend[0];
+    const bool scene = scene_size && at.n && at.color[0] && at.depth && temporal_scene_format(at.color_format[0]);
+    char line[200];
+    if (scene)
+        snprintf(line, sizeof line, "%c scene dt%d dw%d blend[%u %u %u | %u %u %u] prog %016llx", k, s.ds.dt != 0, s.ds.dw != 0,
+                 blend ? (unsigned)b.src_rgb : 0u, blend ? (unsigned)b.dst_rgb : 0u, blend ? (unsigned)b.eq_rgb : 0u,
+                 blend ? (unsigned)b.src_a : 0u, blend ? (unsigned)b.dst_a : 0u, blend ? (unsigned)b.eq_a : 0u,
+                 (unsigned long long)p.key);
+    else
+        snprintf(line, sizeof line, "%c other %ux%u fmt %d%s dt%d dw%d blend[%u %u %u] prog %016llx", k, at.width, at.height,
+                 at.n ? (int)at.color_format[0] : 0, at.depth ? " +depth" : "", s.ds.dt != 0, s.ds.dw != 0,
+                 blend ? (unsigned)b.src_rgb : 0u, blend ? (unsigned)b.dst_rgb : 0u, blend ? (unsigned)b.eq_rgb : 0u,
+                 (unsigned long long)p.key);
+    if (t.n && !strcmp(line, t.last)) {
+        t.n++;
+        return;
+    }
+    if (t.n) logf("vk: reactive trace: %s x%d", t.last, t.n), t.lines++;
+    snprintf(t.last, sizeof t.last, "%s", line);
+    t.n = 1;
+}
+
 void reactive_scene_draw(VkCommandBuffer cmd, const Program& p, const NvnState& s, const Targets& at) {
     if (!reactive::wanted()) return;
     if (!at.n || !at.color[0] || !at.depth || !temporal_scene_format(at.color_format[0])) {
+        reactive_trace(p, s, at, false);   // (RTRACE1: another target, or the scene's format with no depth bound)
         if (reactive::run_open()) {
             end_pass(cmd);
             reactive::end_run(cmd);
@@ -7698,13 +7755,18 @@ void reactive_scene_draw(VkCommandBuffer cmd, const Program& p, const NvnState& 
     struct Seen { uint64_t frame; uint32_t w, h; };
     static thread_local Seen seen{~0ull, 0, 0};
     if (seen.frame != now) {   // (once a frame on each thread, not once a draw)
-        const bool chain = temporal_jitter_size(0) != 0;   // (one upscaler at a time: the chain's engine, else FSR 3.1)
+        // (RJIT1: the scene's size whether the host jitters or not: by the jitter's size alone, RX_VK_FSR_JITTER=0 left the
+        // reactive mask off and the rain gone again)
+        const MkwVkJitter chain_s = temporal_scene_sample();
+        const bool chain = chain_s.width != 0;   // (one upscaler at a time: the chain's engine, else FSR 3.1)
         if (chain && (upscaler_rows::is_fsr4(temporal_mode()) || upscaler_rows::is_xess(temporal_mode())))
             seen = {now, 0, 0};
-        else
-            seen = {now, chain ? temporal_jitter_size(0) : fsr3_inputs::jitter_size(0),
-                    chain ? temporal_jitter_size(1) : fsr3_inputs::jitter_size(1)};
+        else {
+            const MkwVkJitter sz = chain ? chain_s : fsr3_inputs::scene_sample();
+            seen = {now, sz.width, sz.height};
+        }
     }
+    reactive_trace(p, s, at, seen.w && at.width == seen.w && at.height == seen.h);   // (RTRACE1)
     if (!seen.w || at.width != seen.w || at.height != seen.h) {
         if (reactive::run_open()) {
             end_pass(cmd);

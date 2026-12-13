@@ -115,7 +115,20 @@ void main() {
     if (fl_on && pc.pq == 0 && imageLoad(fpar, ivec2(15, 0)).r == 0xFADE0001u) {
         const float Tc = fpf(0), Wc = fpf(1), sc_ = fpf(2), Tp0 = fpf(4), Wp0 = fpf(5), sp_ = fpf(6);
         const bool okc = sc_ >= 0.6 && Tc == Tc && Wc == Wc, okp = sp_ >= 0.6 && Tp0 == Tp0 && Wp0 == Wp0;
-        const bool fade = okc && (Tc < 0.97 || Wc > 0.02 || (okp && (Tp0 < 0.97 || Wp0 > 0.02)));
+        // (2026-12-13, FL3) and only a fade under way: the two frames' models apart. A dimming that holds (the text box's
+        // spotlight in the Temple of Time: the scene darkened around Link and the pedestal, not evenly) has one T for both
+        // frames, a wrong one for a dim that is not even, and every made frame was re-dimmed by it where its pixels happened to
+        // fit: the light shafts and walls flickered at 30 Hz for as long as the box was up (the 2026-12-13 video), and
+        // RX_VK_FG_FADEFIT=0 stopped it. A dim that holds is the HUD layer's, per pixel, as before FL1; a fade that moves (a
+        // cutscene skipped, an area's fade) changes T or W by far more than 0.004 a frame and keeps FL1. A frame before that
+        // did not fit (a fade's first frame after a cut) is taken as moving, as before
+        // (FL3b, titlescreen4's videos: with 0.004 the box still flashed now and then, a frame or a few, when Navi or the box's
+        // arrow moved the fit: a spotlight's T wanders by more than that. OoT's fades move T 0.03-0.15 a frame (FS6's dumps:
+        // 0.13 -> 0.27), so 0.02 still takes any fade shorter than ~1.5 s; a slower one is the per-pixel layer's, which lags a
+        // little. And the model must fit the picture: an even fade fits all but the HUD (over 75 % of the samples), a
+        // spotlight's dim does not)
+        const bool moving = !okp || abs(Tc - Tp0) > 0.02 || abs(Wc - Wp0) > 0.02;
+        const bool fade = okc && sc_ >= 0.75 && moving && (Tc < 0.97 || Wc > 0.02 || (okp && (Tp0 < 0.97 || Wp0 > 0.02)));
         if (fade) {
             const float Tp = okp ? Tp0 : Tc, Wp = okp ? Wp0 : Wc;
             const vec3 sl = linear(texelFetch(shown, x, 0).rgb), cl = linear(texelFetch(scene_cur, x, 0).rgb);

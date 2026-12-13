@@ -291,8 +291,23 @@ static int user_mount(const char *name, const char *sub) {
     return ok;
 }
 
+/* (2026-12-13, SAVE1) The saves from before a console user had saves of their own (save/<the shared uid>) go, whole, to the first
+   of the console's users (not a guest) to start the title with none of their own yet: moved, so the others and the guests start
+   new ones. Before the game asks whether its saves exist (host/nn_applet.c account_uid, hos_account_adopts) */
+int hos_account_adopts(uint64_t w0, uint64_t w1);   /* nn_applet.c */
+static void save_adopt(uint64_t w0, uint64_t w1) {
+    if (!hos_user_dir || !hos_account_adopts(w0, w1)) return;
+    char own[HOS_FS_PATH], shared[HOS_FS_PATH];
+    snprintf(own, sizeof own, "%s\\save\\%016llx%016llx", hos_user_dir, (unsigned long long)w1, (unsigned long long)w0);
+    snprintf(shared, sizeof shared, "%s\\save\\%016llx%016llx", hos_user_dir, (unsigned long long)w1, 1ULL);
+    if (GetFileAttributesA(own) != INVALID_FILE_ATTRIBUTES || GetFileAttributesA(shared) == INVALID_FILE_ATTRIBUTES) return;
+    const BOOL ok = MoveFileA(shared, own);
+    hos_log("account: the saves from before (%s) %s this user's (%s)", shared, ok ? "are now" : "could not be made", own);
+}
+
 /* nn::fs::IsSaveDataExisting(ApplicationId, account::Uid const&) -> bool */
 HLE(_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE) {
+    save_adopt(G64(ARG(1)), G64(ARG(1) + 8));
     char root[HOS_FS_PATH];
     snprintf(root, sizeof root, "%s\\save\\%016llx%016llx", hos_user_dir, (unsigned long long)G64(ARG(1) + 8),
              (unsigned long long)G64(ARG(1)));
@@ -300,12 +315,14 @@ HLE(_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE) {
 }
 /* MountSaveData(char const*, account::Uid const&) */
 HLE(_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE) {
+    save_adopt(G64(ARG(1)), G64(ARG(1) + 8));
     char sub[64];
     snprintf(sub, sizeof sub, "save\\%016llx%016llx", (unsigned long long)G64(ARG(1) + 8), (unsigned long long)G64(ARG(1)));
     RET(user_mount(gstr(ARG(0)), sub) ? 0 : R_NOT_MOUNTED);
 }
 /* MountSaveDataReadOnly(char const*, ApplicationId, account::Uid const&) */
 HLE(_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE) {
+    save_adopt(G64(ARG(2)), G64(ARG(2) + 8));
     char sub[64];
     snprintf(sub, sizeof sub, "save\\%016llx%016llx", (unsigned long long)G64(ARG(2) + 8), (unsigned long long)G64(ARG(2)));
     RET(user_mount(gstr(ARG(0)), sub) ? 0 : R_NOT_MOUNTED);

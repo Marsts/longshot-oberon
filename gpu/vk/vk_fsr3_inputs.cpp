@@ -703,12 +703,17 @@ void upscaled(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) {
     s.jitter.publish(rw, rh, (uint32_t)dlss_jitter_phases(rw, rh, dw, dh), texture_frame_no());
 }
 
+MkwVkJitter scene_sample() {   // (RJIT1: the scene's size while FSR draws, whether the host jitters or not)
+    State& s = st();
+    if (!fsr3_wanted()) return {};
+    return s.jitter.read(texture_frame_no());
+}
+
 MkwVkJitter jitter_sample() {
     // (RX_VK_FSR_JITTER=0: none. 0 too once FSR has not drawn for a while: the camera as the game has it)
     static const bool off = env_switch("RX_VK_FSR_JITTER") == 0;
-    State& s = st();
-    if (off || !fsr3_wanted()) return {};
-    return s.jitter.read(texture_frame_no());
+    if (off) return {};
+    return scene_sample();
 }
 
 uint32_t jitter_size(int axis) {

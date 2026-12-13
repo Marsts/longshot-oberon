@@ -38,6 +38,50 @@ bool srgb_target = false;   // (those views are sRGB: the window's surface lists
 Fonts fonts_;
 ImTextureData* logo_ = nullptr;
 float logo_aspect = 1;
+ImTextureData* dev_load_[6] = {};   // (RX_VK_MINIMAL_LOADSCREEN: the game's loading icon's layers, load_dev_icon)
+// (2026-12-13, DEVLOAD1, LOADICON2) RX_VK_MINIMAL_LOADSCREEN=1 (opt-in; RX_VK_DEV_LOADSCREEN, its first name, too): the start-up
+// screen black with the game's Triforce loading icon (vk_menu.cpp draw_dev_startup). Its layers come from the player's own game
+// files: the builder makes loading_icon.bin in the title folder (nx2/loading_icon.py); RX_VK_LOADSCREEN_ICON names another file.
+// "LDI1", u32 count, each layer u32 w, h and a byte of coverage a pixel (white, the alpha)
+const char* minimal_loadscreen_env() {
+    const char* e = getenv("RX_VK_MINIMAL_LOADSCREEN");
+    return e && *e ? e : getenv("RX_VK_DEV_LOADSCREEN");
+}
+void load_dev_icon() {
+    const char* on = minimal_loadscreen_env();
+    if (!on || !*on || *on == '0') return;
+    const char* set = getenv("RX_VK_LOADSCREEN_ICON");
+    if (!set || !*set) set = getenv("RX_VK_DEV_LOADSCREEN_FILE");
+#ifdef __PROSPERO__
+    const std::string path = set && *set ? set : "/app0/loading_icon.bin";
+#else
+    const std::string path = set && *set ? set : "loading_icon.bin";
+#endif
+    std::vector<unsigned char> b;
+    uint32_t n = 0;
+    if (!game_font::read_file(path, b) || b.size() < 8 || memcmp(b.data(), "LDI1", 4) || (memcpy(&n, &b[4], 4), n < 6)) {
+        logf("vk: ui: RX_VK_MINIMAL_LOADSCREEN: no loading icon in %s (the builder makes it from the game: nx2/loading_icon.py): "
+             "black alone", path.c_str());
+        return;
+    }
+    size_t at = 8;
+    for (uint32_t i = 0; i < 6; i++) {
+        uint32_t w = 0, h = 0;
+        if (at + 8 > b.size()) return;
+        memcpy(&w, &b[at], 4), memcpy(&h, &b[at + 4], 4);
+        at += 8;
+        if (!w || !h || w > 1024 || h > 1024 || at + (size_t)w * h > b.size()) return;
+        ImTextureData* t = IM_NEW(ImTextureData)();
+        t->Create(ImTextureFormat_RGBA32, (int)w, (int)h);
+        unsigned char* px = (unsigned char*)t->GetPixels();
+        for (size_t k = 0; k < (size_t)w * h; k++) px[4 * k] = px[4 * k + 1] = px[4 * k + 2] = 255, px[4 * k + 3] = b[at + k];
+        at += (size_t)w * h;
+        t->UseColors = true;
+        ImGui::RegisterUserTexture(t);
+        dev_load_[i] = t;
+    }
+    logf("vk: ui: RX_VK_MINIMAL_LOADSCREEN: the start-up screen black, the game's loading icon from %s", path.c_str());
+}
 int64_t presents = 0;   // (frames recorded: when a texture or a staging buffer let go can be destroyed)
 
 PFN_vkVoidFunction load(const char* name, void*) {
@@ -104,25 +148,33 @@ void load_fonts() {
 struct ScriptFonts {
     const char* lang;            // (vk_menu_i18n.h lang_code)
     const char* game[2];         // (the game's fonts by name: vk_game_font.h read_script)
-    const char* system[6];       // (the system's, by path: Windows' own folder, then Linux's usual places: Debian and
-                                 // Ubuntu, Arch, Fedora's two package layouts)
+    const char* system[7];       // (the system's, by path: Windows' own folder, then Linux's usual places: Debian and
+                                 // Ubuntu, Arch, Fedora's two package layouts; last the title folder's fonts/ (PS5: no
+                                 // system font a homebrew can read, so the release ships Noto Sans CJK there: title/fonts))
 };
 #define CJK_LINUX "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", \
                   "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",                                       \
                   "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"
+// (2026-12-13, CJK1) the release's own, in the title folder (/app0 on the console: /data/homebrew/PPSA93339/fonts)
+#ifdef __PROSPERO__
+#define TITLE_FONT(r) "/app0/fonts/NotoSans" r "-Regular.otf"
+#else
+#define TITLE_FONT(r) nullptr
+#endif
 constexpr ScriptFonts kScriptFonts[] = {
     // (Japanese: the system's alone. The game's UDShinGo is a subset of the kanji its own text uses: the menu's others came from
     // the system's font, of another design and size, beside them in one word)
-    {"ja", {nullptr, nullptr}, {"%WINDIR%\\Fonts\\YuGothM.ttc", "%WINDIR%\\Fonts\\meiryo.ttc", CJK_LINUX}},
-    {"zh-Hans", {"FZLTHB", nullptr}, {"%WINDIR%\\Fonts\\msyh.ttc", nullptr, CJK_LINUX}},
-    {"zh-Hant", {"DFPT_C8", nullptr}, {"%WINDIR%\\Fonts\\msjh.ttc", nullptr, CJK_LINUX}},
-    {"ko", {"AsiaKKRST-L", nullptr}, {"%WINDIR%\\Fonts\\malgun.ttf", nullptr, CJK_LINUX}},
+    {"ja", {nullptr, nullptr}, {"%WINDIR%\\Fonts\\YuGothM.ttc", "%WINDIR%\\Fonts\\meiryo.ttc", CJK_LINUX, TITLE_FONT("JP")}},
+    {"zh-Hans", {"FZLTHB", nullptr}, {"%WINDIR%\\Fonts\\msyh.ttc", nullptr, CJK_LINUX, TITLE_FONT("SC")}},
+    {"zh-Hant", {"DFPT_C8", nullptr}, {"%WINDIR%\\Fonts\\msjh.ttc", nullptr, CJK_LINUX, TITLE_FONT("TC")}},
+    {"ko", {"AsiaKKRST-L", nullptr}, {"%WINDIR%\\Fonts\\malgun.ttf", nullptr, CJK_LINUX, TITLE_FONT("KR")}},
     // (every other language: Latin letters with their accents and Cyrillic, which the game's Latin fonts may not all have)
     {"*", {nullptr, nullptr},
      {"%WINDIR%\\Fonts\\segoeui.ttf", nullptr, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
       "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"}},
 };
 #undef CJK_LINUX
+#undef TITLE_FONT
 std::string expand(const char* path) {
     std::string p(path);
     if (p.rfind("%WINDIR%", 0) == 0) {
@@ -148,6 +200,9 @@ void merge(std::vector<unsigned char> bytes, const char* name) {
         ImGui::GetIO().Fonts->AddFontFromMemoryTTF(data.data(), (int)data.size(), 18.0f, &cfg);
     }
 }
+// (2026-12-13, CJK1) a CJK language's name shown by a language row in a menu of another script (日本語 in English): its font
+// merged in before the next frame, as the menu in that language would (one frame of boxes, then the name). Latin names need none
+std::atomic<const char*> script_wanted{nullptr};
 void script_fonts(const char* lang) {
     static std::vector<std::string> done;
     const char* key = lang;
@@ -422,6 +477,7 @@ bool init() {
     ImGui::RegisterUserTexture(logo_);
     logo_aspect = (float)longshot_logo_w / longshot_logo_h;
 #endif
+    load_dev_icon();
     logf("vk: ui: Dear ImGui %s on the window's images (format %d%s)", IMGUI_VERSION, (int)pipeline_format,
          srgb_target ? ", sRGB: colours made linear" : "");
     return true;
@@ -462,12 +518,21 @@ bool begin(uint32_t w, uint32_t h) {
     io.DeltaTime = last && now > last ? std::min((float)((now - last) / 1e9), 0.25f) : 1.0f / 60.0f;
     last = now;
     script_fonts(i18n::lang_code());   // (the menu's language's letters: merged in once, before the frame)
+    if (const char* want = script_wanted.exchange(nullptr)) script_fonts(want);   // (a language row's name: want_script)
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
     bake_some();
     return true;
 }
 const Fonts& fonts() { return fonts_; }
+void want_script(const char* code) {
+    if (!code) return;
+    for (const char* cjk : {"ja", "ko", "zh-Hans", "zh-Hant"})
+        if (!strcmp(code, cjk)) {
+            script_wanted.store(cjk);
+            return;
+        }
+}
 void prebake(const float* px, int n) {
     if (!ready) return;
     to_bake.clear(), kept.clear(), baked_sizes.clear();   // (the sizes of the unit now only)
@@ -481,6 +546,13 @@ void prebake(const float* px, int n) {
 ImTextureData* logo(float* aspect) {
     *aspect = logo_aspect;
     return logo_;
+}
+/// (DEVLOAD1) the loading icon's layer i (0 glow, 1 Triforce, 2 grain, 3-5 the top, right and left pieces), or null
+ImTextureData* dev_loading_layer(int i) { return i >= 0 && i < 6 ? dev_load_[i] : nullptr; }
+/// (DEVLOAD1) whether the switch is on (with or without the icon's file)
+bool dev_loadscreen() {
+    static const bool on = [] { const char* e = minimal_loadscreen_env(); return e && *e && *e != '0'; }();
+    return on;
 }
 
 void idle() {

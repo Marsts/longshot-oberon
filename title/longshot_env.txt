@@ -1,5 +1,5 @@
-# Longshot Oberon 3.2.0: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on
-# the console as longshot_env.txt (replace the old one). Every line here is set the way it was tested for 3.2.0: the ones
+# Longshot Oberon 3.3.0: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on
+# the console as longshot_env.txt (replace the old one). Every line here is set the way it was tested for 3.3.0: the ones
 # you can change to taste are marked "yours", the rest are tested values (some of them differ from the code's own default,
 # so keep them in the file even if they look like defaults).
 
@@ -27,6 +27,20 @@ RX_VK_FG_SNAP=1
 RX_VK_FG_LOWLAT=1
 # run FSR 3.1 frame interpolation on the PS5 async compute queue (saves ~4.5 ms/frame on the graphics queue)
 RX_VK_FG_ASYNC=1
+# fades (area transitions, skipped cutscenes) made as one model of the whole picture: no fragments, not stepping at 30.
+# 1 is also the built-in value; 0 only for testing
+RX_VK_FG_FADEFIT=1
+
+# ---- saves ----
+# yours (opt-in): each PS5 user gets saves of their own (user/save/<their folder>), every guest account shares one; the
+# saves from before go to the first user to start with it on. Without it, every user shares one save, as before
+#HOS_PS5_SAVE_PER_USER=1
+
+# ---- start-up screen ----
+# yours (opt-in): the shader and pipeline start-up screen as a console title's loading screen: black, the game's own Triforce
+# loading icon in the bottom right (made from your game file by the builder: loading_icon.bin in the title folder). Remove the
+# # to turn it on; without it, the start-up screen with its progress bar as before
+#RX_VK_MINIMAL_LOADSCREEN=1
 
 # ---- motion blur (yours: 0-100, 0 off) ----
 # a camera-shutter blur on the 3D (never the HUD), along each pixel's own motion, so a pan at 30 doesn't step.
@@ -38,9 +52,15 @@ RX_VK_MBLUR=15
 # sharpening of the 3D before the HUD is controlled live by Sharpness in the in-game menu (longshot_options.ini, default 30)
 # the texture detail follows the upscaler's real resolution, a touch sharper than the game's own
 RX_VK_FSR_LOD=1
+# FSR 3.1 without its sub-pixel camera jitter: some of the game's effect layers (the Sacred Realm's platform glow, the shine on
+# water) are not jittered with the scene, and in 3 of FSR's 10 jitter positions FSR threw them out for a frame (a flicker
+# ~9 times a second). Edges a touch less smoothed; Sharpness in the menu covers the softness. Remove the line for the jitter
+RX_VK_FSR_JITTER=0
 RX_VK_DLSS_LOD_OFFSET=-1.2
 # water bodies, smoke, fire and sparks kept crisp under FSR 3.1 (controlled live by Reactive mask in the menu, default On)
 #RX_VK_REACTIVE=1
+# rain, sparks and other thin streaks kept visible under FSR (0: off, default 30; lower if thin effects flicker)
+#RX_VK_REACTIVE_DETAIL=30
 # the game's handheld settings used docked too, for GPU and memory room: its LOD start distance (LodStartDistCoef),
 # its handheld foliage and undergrowth (HandheldAggressive) and its volume fog resolution (VolumeFogResScale).
 # yours: 0 for the docked ones (more GPU work and memory)

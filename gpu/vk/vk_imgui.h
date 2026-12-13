@@ -20,6 +20,9 @@ struct Fonts {
 /// cannot draw here (no views of the window's images: the surface does not allow drawing into them)
 bool begin(uint32_t w, uint32_t h);
 const Fonts& fonts();
+/// (CJK1) A language row shows this language's name (a code: "ja", "zh-Hans"): its letters' font merged in before the next frame
+/// (CJK only; once each)
+void want_script(const char* code);
 /// The start-up screen's logo (assets/longshot.png), or null; its width over its height in *aspect
 ImTextureData* logo(float* aspect);
 /// The frame's drawing over the window's image `index` (TRANSFER_DST_OPTIMAL before and after): new glyphs and textures

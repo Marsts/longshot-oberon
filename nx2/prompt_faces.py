@@ -43,6 +43,16 @@ def _parts(axis, sticks, dpad, face, small, home, shoulders, **boxes):
                 rshoulder=(axis - sx, sy, 0), **boxes)
 
 
+def _touchpad_back(parts):
+    """(2026-12-13, TPAD1) the console's Back is the touchpad's click (host/ps5/hos_sdl_ps5.c: scePad's TOUCH_PAD is HOS_PAD_BACK,
+    the Switch's Minus; Create/Share is the system's): Back's part the touchpad, a disc of its height at its centre that its line
+    comes to from above, ending on its top edge; the rest of the touchpad, its two ends, still boxes the lines keep off"""
+    x0, y0, x1, y1 = parts.pop("touchpad")
+    r = (y1 - y0) // 2
+    cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+    return dict(parts, back=(cx, cy, r), touchpad_l=(x0, y0, cx - r, y1), touchpad_r=(cx + r, y0, x1, y1))
+
+
 SWITCH_PARTS = _parts(1159, ((348, 227, 48), (683, 348, 48)), (455, 348, 45, 17),
                       ((800, 168), (731, 227), (869, 227), (800, 286), 32), (477, 161, 19), (631, 227, 21), ((375, 39), (290, 60)))
 
@@ -63,24 +73,26 @@ FACES = {
         drawing=("kenney_input_playstation_series.otf", "controller_playstation4", [
             ("dpad", .195, .290, .180, None), ("stick", .340, .520, .150, "lstick"), ("stick", .660, .520, .150, "rstick"),
             ("pad", .499, .200, (.320, .280), None), ("face", .742, .285, .072, "west"), ("face", .814, .175, .072, "north"),
-            ("face", .814, .395, .072, "south"), ("face", .886, .285, .072, "east"), ("small", .298, .130, .036, "back"),
+            ("face", .814, .395, .072, "south"), ("face", .886, .285, .072, "east"), ("small", .298, .130, .036, None),
             ("small", .702, .130, .036, "start"), ("small", .500, .510, .046, "guide")]),
-        parts=_parts(1160, ((447, 357, 40), (713, 357, 40)), (326, 237, 49, 18), ((841, 177), (781, 234), (901, 234), (841, 292), 28),
-                     (412, 153, 12), (580, 352, 16), ((320, 67), (408, 97)), touchpad=(446, 117, 712, 263)),
+        parts=_touchpad_back(_parts(1160, ((447, 357, 40), (713, 357, 40)), (326, 237, 49, 18),
+                                    ((841, 177), (781, 234), (901, 234), (841, 292), 28), (412, 153, 12), (580, 352, 16),
+                                    ((320, 67), (408, 97)), touchpad=(446, 117, 712, 263))),
         icons=dict(_DPAD, south="button_cross", east="button_circle", west="button_square", north="button_triangle",
-                   back="/playstation4_button_share", start="/playstation4_button_options", lshoulder="trigger_l1",
+                   back="/playstation4_touchpad_press", start="/playstation4_button_options", lshoulder="trigger_l1",
                    rshoulder="trigger_r1", ltrigger="trigger_l2", rtrigger="trigger_r2", lstick="button_l3", rstick="button_r3")),
     "ps5": dict(
         font="kenney_input_playstation_series.otf", prefix="playstation_",
         drawing=("kenney_input_playstation_series.otf", "controller_playstation5", [
             ("dpad", .170, .265, .190, None), ("stick", .320, .490, .145, "lstick"), ("stick", .680, .490, .145, "rstick"),
             ("pad", .498, .175, (.400, .300), None), ("face", .765, .265, .078, "west"), ("face", .840, .150, .078, "north"),
-            ("face", .840, .380, .078, "south"), ("face", .915, .265, .078, "east"), ("small", .248, .080, .036, "back"),
+            ("face", .840, .380, .078, "south"), ("face", .915, .265, .078, "east"), ("small", .248, .080, .036, None),
             ("small", .750, .080, .036, "start"), ("small", .496, .480, .046, "guide"), ("small", .496, .575, .030, None)]),
-        parts=_parts(1158, ((430, 341, 39), (730, 341, 39)), (305, 217, 51, 19), ((863, 153), (800, 217), (925, 217), (863, 281), 30),
-                     (370, 114, 12), (577, 336, 16), ((321, 52), (383, 70)), touchpad=(412, 84, 744, 250), mute=(563, 375, 591, 403)),
+        parts=_touchpad_back(_parts(1158, ((430, 341, 39), (730, 341, 39)), (305, 217, 51, 19),
+                                    ((863, 153), (800, 217), (925, 217), (863, 281), 30), (370, 114, 12), (577, 336, 16),
+                                    ((321, 52), (383, 70)), touchpad=(412, 84, 744, 250), mute=(563, 375, 591, 403))),
         icons=dict(_DPAD, south="button_cross", east="button_circle", west="button_square", north="button_triangle",
-                   back="/playstation5_button_create", start="/playstation5_button_options", lshoulder="trigger_l1",
+                   back="/playstation5_touchpad_press", start="/playstation5_button_options", lshoulder="trigger_l1",
                    rshoulder="trigger_r1", ltrigger="trigger_l2", rtrigger="trigger_r2", lstick="button_l3", rstick="button_r3")),
     "steamdeck": dict(
         font="kenney_input_steam_deck.otf", prefix="steamdeck_",

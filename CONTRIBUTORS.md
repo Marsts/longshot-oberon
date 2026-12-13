@@ -3,6 +3,15 @@
 People who reported, suggested or contributed changes to Longshot Oberon, by release. The upstream projects this port
 builds on are credited in the README.
 
+## 3.3.0
+
+| Contributor | Contribution |
+| --- | --- |
+| [@valerian-constantin](https://github.com/valerian-constantin) | Reported the Threads of Time and other Minus prompts showing Create instead of the touchpad on PlayStation controllers |
+| [@bluegaterune](https://github.com/bluegaterune) | Pinned it down as the Create/Share icon, also on the Basic Controls page, which led to the touchpad and d-pad fixes on that page |
+| [@Master-Leee](https://github.com/Master-Leee) | Reported garbled text and missing glyphs in the settings menu in Simplified and Traditional Chinese (now Noto Sans CJK for Chinese, Japanese and Korean) |
+| [@novais1st](https://github.com/novais1st) | Suggested separate saves for each console user (now an option, `HOS_PS5_SAVE_PER_USER=1`: one save per PS5 user, all guests sharing one) |
+
 ## 3.2.0
 
 | Contributor | Contribution |

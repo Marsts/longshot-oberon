@@ -258,6 +258,7 @@ int plural(int n) {
 }
 int lang_count() { return menu_i18n::kLangCount; }
 const char* lang_name(int index) { return menu_i18n::kLangs[std::clamp(index, 0, menu_i18n::kLangCount - 1)].name; }
+const char* lang_code_at(int index) { return menu_i18n::kLangs[std::clamp(index, 0, menu_i18n::kLangCount - 1)].code; }
 
 std::string tr_text(const std::string& s) {
     const int lang = lang_now();

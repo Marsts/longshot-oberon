@@ -125,6 +125,7 @@ int temporal_status(char* b, size_t n);
 uint32_t temporal_jitter_size(int axis);
 /// One completed sample shared by DLSS, FSR 4 and FSR 3.1 on the chain; all zero while inactive.
 MkwVkJitter temporal_jitter_sample();
+MkwVkJitter temporal_scene_sample();   // (RJIT1: the same, the host's jitter on or off)
 
 // ---- what an engine is given and does ----
 

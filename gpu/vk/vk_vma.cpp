@@ -156,6 +156,44 @@ VmaPool target_images_pool() {
     return target_image_pool;
 }
 
+// (2026-12-13, RTSMALL1) and the small ones in blocks of their own again. OoT gives each character near the camera a shadow depth
+// map whose side it works out anew every frame (397, 439, 479 ...): a shape the render target pool never sees twice, so about half
+// of all target images were made new and destroyed a few frames later (hitches.log: 9,573 made, 9,419 destroyed, ~49 a second).
+// Made and freed among the frame's large targets in the same 32 MB blocks, they left holes those cannot use: 31 blocks 496 MB held
+// 198 MB of images in 106 free ranges, the largest 16 MB, memory the textures then lacked. Under SMALL_TEXELS (~2 MB) a target's
+// image goes into 8 MB blocks of its own, the large targets' blocks stay whole. RX_VK_TARGET_SMALL_POOL=0: one pool, as before
+VmaPool small_target_image_pool = VK_NULL_HANDLE;
+bool small_target_pool_tried = false;
+constexpr uint64_t kSmallTargetTexels = 512u << 10;
+VmaPool small_target_images_pool() {
+    if (small_target_pool_tried) return small_target_image_pool;
+    small_target_pool_tried = true;
+    const char* e = getenv("RX_VK_TARGET_SMALL_POOL");
+    if ((e && !atoi(e)) || !target_images_pool()) return VK_NULL_HANDLE;
+    VmaPoolCreateInfo pi{};
+    VkImageCreateInfo rep{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};   // (the same memory type as the large targets' pool)
+    rep.imageType = VK_IMAGE_TYPE_2D;
+    rep.format = VK_FORMAT_R8G8B8A8_UNORM;
+    rep.extent = {256, 256, 1};
+    rep.mipLevels = rep.arrayLayers = 1;
+    rep.samples = VK_SAMPLE_COUNT_1_BIT;
+    rep.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VmaAllocationCreateInfo ai{};
+    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    ai.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    uint32_t type = 0;
+    if (vmaFindMemoryTypeIndexForImageInfo(vma, &rep, &ai, &type) != VK_SUCCESS) return VK_NULL_HANDLE;
+    pi.memoryTypeIndex = type;
+    pi.blockSize = 8ull << 20;
+    if (vmaCreatePool(vma, &pi, &small_target_image_pool) != VK_SUCCESS) small_target_image_pool = VK_NULL_HANDLE;
+    logf("vk: small render targets' images (under %llu Ki texels) from 8 MB blocks of their own%s",
+         (unsigned long long)(kSmallTargetTexels >> 10), small_target_image_pool ? "" : ": not made");
+    return small_target_image_pool;
+}
+bool small_target(const VkImageCreateInfo& ci) {
+    return (uint64_t)ci.extent.width * ci.extent.height * ci.extent.depth * ci.arrayLayers < kSmallTargetTexels;
+}
+
 // (longshot, RX 7800 XT: part of a pool's blocks made at the start, not when the game first needs them. Each is a vkAllocateMemory of
 // 128 MB, ~170 ms on AMD's driver, on the replay thread: ~70 of them in a walk across Hyrule Field, the frame rate dropping to the low
 // 40s whenever new ground came in. In the pool the sampled textures are made in and no other, 15% of the card's memory, 2 to 24 blocks,
@@ -337,6 +375,7 @@ bool create_image(const VkImageCreateInfo& ci, VkImage& image, VmaAllocation& al
     static const bool no_pool = env_on("RX_VK_NO_IMAGE_POOL");
     if (VmaPool pool = no_pool ? VK_NULL_HANDLE
                        : textures && textures_pool() ? textures_pool()
+                       : target && small_target(ci) && small_target_images_pool() ? small_target_images_pool()
                        : target && target_images_pool() ? target_images_pool() : images_pool()) {
         VmaAllocationCreateInfo pai = ai;
         pai.pool = pool;
@@ -505,12 +544,13 @@ void destroy_sparse_buffer(VkBuffer buffer) {   // (its blocks' memory is the ca
 /// (every heap: what VMA has in blocks and allocations there, what the process uses of it, its budget; one line)
 /// The image pools: their blocks, the images in them, and the free ranges between them (every 600 presents, with the heaps)
 void vma_log_image_blocks() {
-    for (VmaPool pool : {image_pool, target_image_pool, texture_pool}) {
+    for (VmaPool pool : {image_pool, target_image_pool, small_target_image_pool, texture_pool}) {
         if (!pool) continue;
         VmaDetailedStatistics d{};
         vmaCalculatePoolStatistics(vma, pool, &d);
         logf("vk: image blocks%s: %u blocks %llu MB, %u images %llu MB; %u free ranges, the largest %llu MB",
-             pool == target_image_pool ? " (render targets)" : pool == texture_pool ? " (textures, compacted)" : "", d.statistics.blockCount,
+             pool == target_image_pool ? " (render targets)" : pool == small_target_image_pool ? " (small render targets)"
+             : pool == texture_pool ? " (textures, compacted)" : "", d.statistics.blockCount,
              (unsigned long long)(d.statistics.blockBytes >> 20), d.statistics.allocationCount,
              (unsigned long long)(d.statistics.allocationBytes >> 20), d.unusedRangeCount,
              (unsigned long long)(d.unusedRangeSizeMax >> 20));

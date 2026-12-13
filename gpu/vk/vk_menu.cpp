@@ -81,6 +81,10 @@ extern char** environ;
 #endif
 
 namespace mkwvk {
+namespace ui {   // (2026-12-13, DEVLOAD1: vk_imgui.cpp, the dev-only loading screen; here, not in vk_imgui.h: no header changed)
+ImTextureData* dev_loading_layer(int i);
+bool dev_loadscreen();
+} // namespace ui
 int64_t slot_wait_ns();   // (vk_replay.cpp: the replay's waits for a recording slot so far, the FPS counter's Dev line)
 int display_refresh_mhz();   // (vk_main.cpp: the window's display, asked once a second at most: the FPS counter's V-Sync target)
 HWND app_window();
@@ -417,10 +421,14 @@ const char* hn_dlss_model(int v, int variant) {
 }
 /// The Game language row (opts.game_lang): language.txt's language, written once the row is left (game_lang_tick); the game
 /// reads it at its start
-const char* tx_game_lang(int v) { return i18n::game_lang_name(v); }
+const char* tx_game_lang(int v) {
+    ui::want_script(i18n::game_lang_code(v));   // (CJK1: 日本語 and the others drawn in their own letters, whatever the menu's)
+    return i18n::game_lang_name(v);
+}
 /// The Menu language row (opts.menu_lang): Auto, then each language by its own name (vk_menu_i18n.h)
 const char* tx_menu_lang(int v) {
     if (v <= 0) return "Auto (game's language)";
+    ui::want_script(i18n::lang_code_at(v - 1));   // (CJK1: as tx_game_lang)
     return i18n::lang_name(v - 1);
 }
 const char* hn_menu_lang(int v, int variant) {
@@ -1538,11 +1546,22 @@ Row rows[] = {
     {TAB_GRAPHICS, "Ultrawide menus", &opts.wide_menus, 0, 2, 1, tx_wide_menus,
      "With the Aspect ratio at the monitor's shape: the pause, item and map menus, and what shows beside them. Loading "
      "screens and pre-rendered movies, which draw no world either, get the same sides. Changes at once.", hn_wide_menus, false, true},
+#ifdef __PROSPERO__
+    // (2026-12-13, HDRNOTE) the rows stay, marked: PS5 Vulkan's VideoOut swapchain (the prebuilt PS5_Mesa RADV) lists only 8-bit
+    // SDR formats, so HDR on falls back to SDR (vk_main.cpp: "the display lists no HDR10 surface"). They work once it lists HDR10
+    {TAB_GRAPHICS, "HDR (not supported under PS5 Vulkan)", nullptr, 0, 0, 0, nullptr, nullptr, nullptr, false, true, -1, true},
+    {TAB_GRAPHICS, "HDR", &opts.hdr, 0, 2, 1, tx_hdr,
+     "Not supported under PS5 Vulkan yet: its display output offers SDR only, so the picture stays SDR whatever is chosen here. "
+     "On PC: HDR10 out on an HDR display. Expanded: the game's SDR picture, its white at the paper white and its highlights up "
+     "to the peak. Native: the game's own HDR, told the display's peak and paper white.",
+     nullptr, false, true},
+#else
     {TAB_GRAPHICS, "HDR", nullptr, 0, 0, 0, nullptr, nullptr, nullptr, false, true, -1, true},
     {TAB_GRAPHICS, "HDR", &opts.hdr, 0, 2, 1, tx_hdr,
      "HDR10 out on an HDR display (Windows: Use HDR on in the display settings). Expanded: the game's SDR picture, its white at "
      "the paper white and its highlights up to the peak. Native: the game's own HDR, told the display's peak and paper white.",
      nullptr, false, true},
+#endif
     {TAB_GRAPHICS, "HDR paper white", &opts.hdr_white, 80, 400, 10, tx_nits,
      "How bright the picture's white is with HDR on. Around 200 for a normal room; higher in a bright one.", nullptr, false, true},
     {TAB_GRAPHICS, "HDR peak brightness", &opts.hdr_peak, 400, 4000, 100, tx_nits,
@@ -3151,6 +3170,10 @@ const char* pad_name(int p) {
         {"A", "B", "X", "Y", "View", "Steam", "Menu", "L3", "R3", "L1", "R1", "D-pad up", "D-pad down", "D-pad left",
          "D-pad right", "L2", "R2"}};
     const int face = opts.prompts ? opts.prompts - 1 : host && host->prompt_face ? host->prompt_face() : -1;
+#ifdef __PROSPERO__
+    // (2026-12-13, TPAD1) on the console Back is the touchpad's click (host/ps5/hos_sdl_ps5.c), not Share or Create
+    if (p == HOS_PAD_BACK && (face == HOS_PROMPT_PS4 || face == HOS_PROMPT_PS5)) return "Touch pad";
+#endif
     return t[face >= 0 && face < HOS_PROMPT_KEYBOARD ? face + 1 : 0][p];
 }
 const char* key_name(int vk) {
@@ -5050,7 +5073,39 @@ void draw_fps(ui::Ctx& c, bool under_banner) {
 
 /// The start-up screen: the logo, the wordmark, what the start is doing, a bar, on a warm dark. A little below the middle; what
 /// is under the logo at 0.86 of the logo's scale. startup_fade, 0 to 1, darkens it all to black as it ends
+// (2026-12-13, DEVLOAD1, LOADICON2: opt-in) RX_VK_MINIMAL_LOADSCREEN=1: black, the game's Triforce loading icon in the bottom right, its glow
+// breathing and its three pieces lit in turn (top, right, left), as a console title's loading screen; the fade to black as ever.
+// The layers: vk_imgui.cpp load_dev_icon
+void draw_dev_startup(ui::Ctx& c) {
+    const float w = c.w, h = c.h;
+    c.d->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), ui::rgba(0, 0, 0));
+    if (ui::dev_loading_layer(1)) {
+        // (by the screen's height alone, whatever its resolution or the menu's size: the icon 4.4% of it, its edges 4% of it in from
+        // the right and the bottom, as a console title's loading icon sits; the menu's safe area left out, the corner being the point)
+        const float t = (float)ImGui::GetTime(), size = h * 0.044f, inset = h * 0.04f;
+        const float cx = w - inset - size * 0.5f, cy = h - inset - size * 0.5f;
+        const auto layer = [&](int i, float scale, ImU32 col) {
+            if (ImTextureData* tex = ui::dev_loading_layer(i)) {
+                const float r = size * 0.5f * scale;
+                c.d->AddImage(tex->GetTexRef(), ImVec2(cx - r, cy - r), ImVec2(cx + r, cy + r), ImVec2(0, 0), ImVec2(1, 1), col);
+            }
+        };
+        const float breath = 0.5f + 0.5f * std::sin(t * 2.2f);
+        layer(0, 1.0f, ui::rgba(255, 214, 120, (int)(60 + 70 * breath)));   // (the glow)
+        layer(1, 1.0f, ui::rgba(150, 118, 64, 255));                         // (the Triforce, dim gold)
+        for (int k = 0; k < 3; k++) {   // (each piece lit in turn: a 1.8 s round, a third apart)
+            const float ph = std::cos(6.2831853f * (t / 1.8f - k / 3.0f));
+            const float lit = ph > 0 ? ph * ph : 0.0f;
+            layer(3 + k, 1.0f, ui::rgba(255, 236, 170, (int)(255 * lit)));
+        }
+        layer(2, 1.0f, ui::rgba(255, 244, 210, 70));   // (the grain over it)
+    }
+    if (const float f = startup_fade.load(std::memory_order_relaxed); f > 0)
+        c.d->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), ui::rgba(0, 0, 0, (int)(std::min(f, 1.0f) * 255 + 0.5f)));
+}
+
 void draw_startup(ui::Ctx& c) {
+    if (ui::dev_loadscreen()) return draw_dev_startup(c);
     StartupView v;
     {
         std::lock_guard lk(startup_mu);

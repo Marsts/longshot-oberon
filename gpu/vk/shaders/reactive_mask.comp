@@ -12,13 +12,20 @@ layout(push_constant) uniform P {
     ivec2 size;
     float scale;     // (the difference above threshold times this)
     float limit;     // (and no more than this: a mask of 1 leaves a pixel no history at all, which flickers)
-    int flags;       // (1: tint `color` magenta; 2: max-accumulate with existing `mask`; 4: debug-only read from `mask`)
+    int flags;       // (1: tint `color` magenta; 2: max-accumulate with existing `mask`; 4: debug-only read from `mask`;
+                     //  bits 16..31: the thin-streak boost times 256, 0 none: REACTIVE5 below)
     float threshold; // (tiny quantization floor; 0.008 rejects 11-bit float noise while keeping water crisp)
 } pc;
 
 vec3 seen(vec3 c) {
     c = max(c, vec3(0.0));
     return c / (1.0 + max(c.r, max(c.g, c.b)));
+}
+
+float diff_at(ivec2 p) {
+    p = clamp(p, ivec2(0), pc.size - ivec2(1));
+    const vec3 d = abs(seen(texelFetch(scene, p, 0).rgb) - seen(texelFetch(opaque, p, 0).rgb));
+    return max(d.r, max(d.g, d.b));
 }
 
 void main() {
@@ -28,9 +35,20 @@ void main() {
     if ((pc.flags & 4) != 0) {
         m = imageLoad(mask, g).r;
     } else {
-        const vec3 d = abs(seen(texelFetch(scene, g, 0).rgb) - seen(texelFetch(opaque, g, 0).rgb));
-        const float raw = max(d.r, max(d.g, d.b));
+        const float raw = diff_at(g);
         m = max(0.0, raw - pc.threshold) * pc.scale;
+        // (2026-12-13, REACTIVE5) Thin streaks (rain, sparks, splashes) change a dark pixel by a few percent: a mask of that much
+        // leaves the upscaler free to average them away while the camera holds still (the graveyard's rain, seen only when it
+        // moved). What stands above its own surroundings (the least of 8 neighbours 2 pixels off) is boosted; a broad, even layer
+        // (mist, a wet floor, water's surface) has no such step and keeps the plain difference, as distant scenery must
+        const float boost = float(uint(pc.flags) >> 16) / 256.0;
+        if (boost > 0.0 && raw > pc.threshold) {
+            float floor_ = raw;
+            for (int y = -2; y <= 2; y += 2)
+                for (int x = -2; x <= 2; x += 2)
+                    if (x != 0 || y != 0) floor_ = min(floor_, diff_at(g + ivec2(x, y)));
+            m = max(m, max(0.0, raw - floor_ - pc.threshold) * boost);
+        }
         m = isnan(m) ? 0.0 : clamp(m, 0.0, pc.limit);
         if ((pc.flags & 2) != 0) m = max(imageLoad(mask, g).r, m);
         imageStore(mask, g, vec4(m));

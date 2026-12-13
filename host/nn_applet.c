@@ -250,10 +250,49 @@ HLE(_ZN2nn2oe25TryPopNotificationMessageEPj) { RET(0); }
 HLE(_ZN2nn2oe22PopNotificationMessageEv) { for (;;) hos_sleep_ns(1000000000LL); }
 
 /* ---- nn::account: one user ------------------------------------------------------------------------------------ */
-static const uint64_t user_uid[2] = {0x0000000000000001ULL, 0x5a3c9e1f0b7d2468ULL};
+/* The one user the game sees. Its uid names the save folder (host/nn_fs.c: user/save/<uid[1]><uid[0]>, hex). Everywhere but the
+   console unless HOS_PS5_SAVE_PER_USER=1: the one uid every build has had (save/5a3c9e1f0b7d24680000000000000001), every
+   console user sharing it. (2026-12-13, SAVE1; opt-in since SAVE2) With HOS_PS5_SAVE_PER_USER=1 each console user has saves of
+   their own: uid[0] 0x505335 ("PS5") and the PS5 user id
+   (save/5a3c9e1f0b7d246850533500<id>), and every guest account the same one (uid[0] "PS5GUEST": a guest made again later still
+   finds them). The saves from before (the shared folder) go to the first non-guest user to start the title (host/nn_fs.c
+   save_adopt) */
+static const uint64_t shared_uid[2] = {0x0000000000000001ULL, 0x5a3c9e1f0b7d2468ULL};
+#define PS5_USER_TAG 0x5053350000000000ULL
+#define PS5_GUEST_UID 0x5053354755455354ULL
+#ifdef __PROSPERO__
+int hos_ps5_save_user(int *guest);   /* host/ps5/hos_sdl_ps5.c */
+#endif
+static uint64_t account_words[2];
+static volatile int account_ready;
+static const uint64_t *account_uid(void) {
+    if (__atomic_load_n(&account_ready, __ATOMIC_ACQUIRE)) return account_words;
+    uint64_t w0 = shared_uid[0], w1 = shared_uid[1];
+#ifdef __PROSPERO__
+    const char *e = getenv("HOS_PS5_SAVE_PER_USER");   /* (SAVE2: opt-in, 1; else the shared saves, as before) */
+    if (e && *e && atoi(e) != 0) {
+        int guest = 0;
+        const int user = hos_ps5_save_user(&guest);
+        if (user >= 0) w0 = guest ? PS5_GUEST_UID : PS5_USER_TAG | (uint32_t)user;
+        static int told;
+        if (!told++)
+            hos_log("account: %s (PS5 user %#x): saves in user/save/%016llx%016llx (HOS_PS5_SAVE_PER_USER=1)",
+                    user < 0 ? "no user: the shared saves" : guest ? "a guest: the guests' saves" : "this user's own saves",
+                    (unsigned)user, (unsigned long long)w1, (unsigned long long)w0);
+    }
+#endif
+    account_words[0] = w0, account_words[1] = w1;
+    __atomic_store_n(&account_ready, 1, __ATOMIC_RELEASE);
+    return account_words;
+}
+/* (host/nn_fs.c) whether a save uid is a console user's own (not a guest's, not the shared one): the one the shared saves go to */
+int hos_account_adopts(uint64_t w0, uint64_t w1) {
+    return w1 == shared_uid[1] && (w0 & 0xFFFFFF0000000000ULL) == PS5_USER_TAG && w0 != PS5_GUEST_UID;
+}
 HLE(_ZN2nn7account10InitializeEv) {}
 /* TryOpenPreselectedUser(UserHandle*) -> bool. A handle is three words; ours carries the uid. */
 HLE(_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE) {
+    const uint64_t *user_uid = account_uid();
     G64(ARG(0)) = user_uid[0];
     G64(ARG(0) + 8) = user_uid[1];
     G64(ARG(0) + 16) = 1;
@@ -262,6 +301,7 @@ HLE(_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE) {
 HLE(_ZN2nn7account9CloseUserERKNS0_10UserHandleE) {}
 /* GetUserId(Uid*, UserHandle const&) -> Result */
 HLE(_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE) {
+    const uint64_t *user_uid = account_uid();
     G64(ARG(0)) = user_uid[0];
     G64(ARG(0) + 8) = user_uid[1];
     RET(0);
@@ -273,6 +313,7 @@ HLE(_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE) {
     RET(0);
 }
 HLE(_ZN2nn7account16GetUserExistenceEPbRKNS0_3UidE) {
+    const uint64_t *user_uid = account_uid();
     *(uint8_t *)GP(ARG(0)) = G64(ARG(1)) == user_uid[0] && G64(ARG(1) + 8) == user_uid[1];
     RET(0);
 }
@@ -420,6 +461,7 @@ HLE(_ZN2nn5prepo12AsyncContextD1Ev) {}
 /* ListAllUsers(int* count, Uid* out, int max) -> Result */
 HLE(_ZN2nn7account12ListAllUsersEPiPNS0_3UidEi) {
     const int n = (int)ARG(2) > 0 ? 1 : 0;
+    const uint64_t *user_uid = account_uid();
     if (n && ARG(1)) {
         G64(ARG(1)) = user_uid[0];
         G64(ARG(1) + 8) = user_uid[1];

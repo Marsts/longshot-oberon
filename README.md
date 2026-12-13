@@ -8,7 +8,7 @@
 
 <p align="center">
   <b>T2NhcmluYSBvZiBUaW1lIE5TMg== (NS2) recompiled, running natively on the base PlayStation 5</b><br>
-  Title <code>PPSA93339</code> · locked 30 fps STABLE up to 60 with built-in async framegen · built from your own game file in one command, on Linux, WSL or Windows
+  Title <code>PPSA93339</code> · locked 30 fps STABLE up to 60 with built-in async framegen · built from your own game file in one command, on Linux, WSL, Windows or macOS
 </p>
 
 <table align="center">
@@ -44,13 +44,13 @@ RDNA2-class GPU driven through RADV, Mesa's Vulkan driver, built for the console
 The game's ARM64 code is translated to C ahead of time and compiled for the console's Zen 2 CPU. The game's NVN graphics
 calls are recorded and replayed through Vulkan, and its shaders are translated to SPIR-V. Nothing is emulated at run time.
 
-**The builder.** This repository holds no game files. Its release zip (`longshot-oberon-3.2.0.zip`) carries the source
+**The builder.** This repository holds no game files. Its release zip (`longshot-oberon-3.3.0.zip`) carries the source
 and every tool the build needs, prebuilt for Linux and for Windows: the compiler, Python, the PS5 payload SDK, the graphics
 driver, FFmpeg and the rest. Put your own game file in the unzipped `longshot_oberon` folder and run the builder for your
 system, `bash build.sh` on Linux or WSL, or double-click `build.cmd` on Windows. Both make the same `eboot.bin` from the
 same zip and game file. Out comes `dist/PPSA93339`, ready to copy to the console: the executable, the game's shader list, the PS5 button
 prompts, the data mods, and the settings this port ships with. Nothing is downloaded and nothing is installed on your PC.
-See [Install and play](#install-and-play).
+See [Install and play](#install-and-play), or [HOW_TO_BUILD.md](HOW_TO_BUILD.md) (also in the release zip) for the build steps alone.
 
 **What it is built on.** The port started from the very first, primitive PS5 Hookshot release
 ([mihawk-99/PS5_Hookshot](https://github.com/mihawk-99/PS5_Hookshot) `ps5-v0.1.0-beta.2`). That release booted the game on a
@@ -77,6 +77,12 @@ What was taken from Longshot, release by release and PR by PR, is in the [Credit
 ---
 
 ## Status and performance
+
+> [!NOTE]
+> **3.3.0: fewer hitches with full-size textures, a smooth title screen, rain kept under FSR, frame-generation flicker fixes, CJK menu fonts and PS5 touchpad prompts.**
+> Short-lived render targets get memory of their own, so the textures keep theirs: with the 1536-texel textures (now built in) a logged route went from 7.8 to 4.8 frames over 40 ms per 5 s.
+> The game's movies decode ahead on a thread of their own, so the title screen's ride no longer stutters. Rain stays visible under FSR 3.1, the Temple of Time text box and the Sacred Realm's water no longer flicker, and the settings menu draws Chinese, Japanese and Korean.
+> Updating from 3.2.0 keeps your whole shader cache: nothing is translated again.
 
 > [!NOTE]
 > **3.2.0: the ending and the Lon Lon Ranch cutscene fixed, a faster start, Longshot 4.1 memory and texture ports, and a macOS builder.**
@@ -130,7 +136,8 @@ Median 1,631 draws a frame in those runs. Routes differ between runs and version
 - **The first start or two after the shader preparation can show a black title screen.** Press a button and the title
   menu should come up; if not, close the title and start it again (it can take two or three tries). It doesn't happen
   again once the cache has been read. Nothing needs to be deleted or rebuilt. The builder prints this at the end too.
-- **Updating from 3.1.0: short hitches in the first grassy areas, once.** The shader cache is kept, but the ~2,300
+- **Updating from 3.1.0 (skipping 3.2.0): short hitches in the first grassy areas, once.** From 3.2.0 nothing is
+  translated again. The shader cache is kept, but the ~2,300
   mesh-fallback (grass) shaders are translated again the first time they are seen, so the first grassy areas (Kokiri
   Forest, Hyrule Field, Lon Lon Ranch) can stall briefly on that first visit. `cache/longshot_programs.bin` also grows by
   about 1.2 GB (the old copies stay unused in it until the next full cache reset). A fresh install has none of this.
@@ -139,6 +146,12 @@ Median 1,631 draws a frame in those runs. Routes differ between runs and version
 - **Frame generation needs AMD FSR 3.1 as the upscaler.** With the game's own upscaler or Off, frame generation gets
   only the camera's motion, not the characters': Link and NPCs ghost on the made frames. Keep the Upscaler row on
   **AMD FSR 3.1** (the shipped `longshot_options.ini` has it) while frame generation is on.
+- **HDR is not supported on the PS5 yet.** The menu's HDR rows are marked "(not supported under PS5 Vulkan)": the
+  console's Vulkan driver (PS5_Mesa) offers only 8-bit SDR output, so the picture stays SDR whatever is chosen.
+- **FSR 3.1 runs without its sub-pixel jitter** (`RX_VK_FSR_JITTER=0` in the shipped `longshot_env.txt`, 3.3.0). Some of
+  the game's effect layers (the Sacred Realm's platform glow, the shine on water) are drawn without the scene's jitter, and
+  FSR dropped them for a frame several times a second. Edges are a touch less smoothed; Sharpness covers the softness.
+  Remove the line to have the jitter back.
 - **Frame generation and glowing effects:** a dead Poe's soul, Navi's halo and some flames can ghost or double on the
   made frames when they move fast. They're see-through particles with no motion of their own for FSR 3.1 to follow.
   An experimental fix (`RX_VK_FG_FX=1`) is in the code but off: it made the game judder when a Poe was on screen.
@@ -180,15 +193,15 @@ Median 1,631 draws a frame in those runs. Routes differ between runs and version
 
 ### Build the title
 
-1. Download the release zip (`longshot-oberon-3.2.0.zip`) from the [Releases](../../releases) page. On plain Windows,
+1. Download the release zip (`longshot-oberon-3.3.0.zip`) from the [Releases](../../releases) page. On plain Windows,
    skip to [Build on Windows](#build-on-windows-no-wsl).
 2. Unzip it **inside Linux or WSL** (your Linux home folder, not a Windows drive: it builds several times faster there).
    On WSL, open *Ubuntu* and run:
    ```bash
    cd ~
-   cp /mnt/c/Users/<you>/Downloads/longshot-oberon-3.2.0.zip .
+   cp /mnt/c/Users/<you>/Downloads/longshot-oberon-3.3.0.zip .
    sudo apt install -y unzip    # if unzip is missing
-   unzip longshot-oberon-3.2.0.zip
+   unzip longshot-oberon-3.3.0.zip
    cd longshot_oberon
    ```
 3. Build, giving it your game file (a Windows path is under `/mnt/<drive>/`):
@@ -204,7 +217,11 @@ Median 1,631 draws a frame in those runs. Routes differ between runs and version
    `build.cmd` does; set either one empty (`RX_FP_NATIVE= bash build.sh`) to build without it.
 
 The result is `dist/PPSA93339`. Everything in it that was made from your game (`eboot.bin`, `image.bin`,
-`longshot_shaders.bin`, `prompts/`) is yours alone: don't share it.
+`longshot_shaders.bin`, `prompts/`, `loading_icon.bin`) is yours alone: don't share it.
+
+Each build copies the shipped `longshot_env.txt` into `dist/PPSA93339` (3.3.0). If the one there was different (your own
+edits), it is kept beside it as `longshot_env.previous.txt`. `longshot_options.ini`, the menu's settings, is left alone
+when it is already there.
 
 ### Build on Windows (no WSL)
 
@@ -306,9 +323,9 @@ Press **Touchpad + Options** (Touchpad click + Start) on your DualSense at any t
 
 | Tab | What's available on PS5 |
 |---|---|
-| **Graphics** | **Output resolution** (1080p / 1440p; applies on restart and switches the PS5 HDMI display mode), **Render scale** (`1.00` down to `0.35` in `0.05` steps, default `0.90`, **live**), **Sharpness** (`0–100`, default `30`, **live**), **Reactive mask** (`On`/`Off`, default `On`, **live**), **Frame generation** (`Off` / `2x`, default `2x`, **live**), **Game frame rate cap** (`30 fps locked` / `Unlocked`, default `30 fps`, **live**), **CRT filter** & lines, **HDR** (Expanded / Native + brightness/contrast/tone mapper), **Anisotropic filtering**, **Shadow resolution** |
+| **Graphics** | **Output resolution** (1080p / 1440p; applies on restart and switches the PS5 HDMI display mode), **Render scale** (`1.00` down to `0.35` in `0.05` steps, default `0.90`, **live**), **Sharpness** (`0–100`, default `30`, **live**), **Reactive mask** (`On`/`Off`, default `On`, **live**), **Frame generation** (`Off` / `2x`, default `2x`, **live**), **Game frame rate cap** (`30 fps locked` / `Unlocked`, default `30 fps`, **live**), **CRT filter** & lines, **HDR** (shown, but not supported under PS5 Vulkan yet: the picture stays SDR), **Anisotropic filtering**, **Shadow resolution** |
 | **Audio** | **Volume**, **Speaker layout** (`Auto`, `Stereo`, `5.1`, `Mono`; channel layout changes apply on restart), **Microphone** (`Off` / DualSense mic for the ocarina) |
-| **Gameplay** | **FPS counter** (level, corner, size, details), **Menu size**, **Field of view**, **Text speed**, **Text size**, **Skip title screen**, **Game language**, **Menu language**, **Skip opening** |
+| **Gameplay** | **FPS counter** (level, corner, size, details), **Menu size**, **Field of view**, **Text speed**, **Text size**, **Skip title screen**, **Game language**, **Menu language** (Chinese, Japanese and Korean drawn with Noto Sans CJK since 3.3.0), **Skip opening** |
 | **Controls** | **Disable camera centering**, **Invert camera X / Y**, **Camera speed**, **Stick dead zone**, **Rumble strength**, **Motion controls** (DualSense gyro on/off, X/Y sensitivity, invert, deadzone), **Button prompts**, **Layout preset & custom bindings** |
 | **Debug** | **Debug tools** (cheats and damage taken, when enabled) |
 
@@ -316,8 +333,8 @@ Press **Touchpad + Options** (Touchpad click + Start) on your DualSense at any t
 
 Two text files beside `eboot.bin` hold the settings. Most everyday options can be edited directly from the in-game menu above; edit the files over FTP only when you want to change engine switches or swap a premade profile.
 
-- **`longshot_options.ini`**: the in-game menu's saved options. The shipped 3.1.0 defaults are: **1920×1080** output (`output_res=1920x1080`), **0.90** render scale (`render_scale=90`, 1746×982 upscaled to 1080p by FSR 3.1), **Sharpness 30** (`sharpness=30`), **Reactive mask On** (`reactive_mask=1`), **AMD FSR 3.1** (`dlss=3`), **2x Frame generation** (`frame_generation=2`), **30 fps locked** (`frame_rate_cap=-1`) with pacing always on, **FOV 100**, **DualSense gyro and mic on**, **PS5 button prompts** (`button_prompts=4`), FPS counter off.
-- **`longshot_env.txt`**: the engine switches, `NAME=value` per line, `#` for comments. Since 3.1.0, `longshot_env.txt` no longer hardcodes output resolution, display mode, render scale, sharpness, reactive mask, frame generation, or the 30 fps lock so you can change all of them from the in-game menu (or `longshot_options.ini`) in real time. The shipped one enables async compute frame generation (`RX_VK_FG_ASYNC=1`) and the quiet log (`HOS_KLOG=0`). A line in the file still wins over a built-in value (`NAME=0` turns one off).
+- **`longshot_options.ini`**: the in-game menu's saved options. The shipped defaults (unchanged since 3.1.0) are: **1920×1080** output (`output_res=1920x1080`), **0.90** render scale (`render_scale=90`, 1746×982 upscaled to 1080p by FSR 3.1), **Sharpness 30** (`sharpness=30`), **Reactive mask On** (`reactive_mask=1`), **AMD FSR 3.1** (`dlss=3`), **2x Frame generation** (`frame_generation=2`), **30 fps locked** (`frame_rate_cap=-1`) with pacing always on, **FOV 100**, **DualSense gyro and mic on**, **PS5 button prompts** (`button_prompts=4`), FPS counter off.
+- **`longshot_env.txt`**: the engine switches, `NAME=value` per line, `#` for comments. Since 3.1.0, `longshot_env.txt` no longer hardcodes output resolution, display mode, render scale, sharpness, reactive mask, frame generation, or the 30 fps lock so you can change all of them from the in-game menu (or `longshot_options.ini`) in real time. The shipped one enables async compute frame generation (`RX_VK_FG_ASYNC=1`), FSR 3.1 without its jitter (`RX_VK_FSR_JITTER=0`) and the quiet log (`HOS_KLOG=0`), and lists the opt-ins (separate saves per user, the minimal start-up screen) with a `#` in front. A line in the file still wins over a built-in value (`NAME=0` turns one off).
 
 ### Premade profiles
 
@@ -329,7 +346,8 @@ Two text files beside `eboot.bin` hold the settings. Most everyday options can b
 
 If you still want one, pick a ready-made profile in
 **[OUTDATED_PREMADE_PROFILES](OUTDATED_PREMADE_PROFILES/)**: download it, rename it to `longshot_env.txt` and copy it into
-`/data/homebrew/PPSA93339/`, replacing the old one (the builder never overwrites an existing `longshot_env.txt`). All of them
+`/data/homebrew/PPSA93339/`, replacing the old one (since 3.3.0 each build puts the shipped one in `dist/PPSA93339`, so copy
+the profile over it after building). All of them
 share the same tested memory and performance settings; they differ only in resolution, the frame-rate lock, the menus at 60
 and frame generation.
 
@@ -379,6 +397,11 @@ and frame generation.
 | `HOS_HANDHELD_LOD=1`, `HOS_HANDHELD_FOLIAGE=1`, `HOS_HANDHELD_FOG=1` | The game's handheld LOD start distance, foliage and volume fog resolution, used docked too for GPU and memory room (`0`: the docked ones) |
 | `#HOS_SPRINT=0`, `#HOS_SPRINT_TOGGLE=0` | Remove the `#` to turn Sprint off, or to sprint only while L3 is held |
 | `RX_VK_LIGHT_CAP=0` | Keep it at 0: any other value makes water reflections flash in long sessions (see [Known issues](#status-and-performance)) |
+| `RX_VK_FG_FADEFIT=1` | Frame generation makes fades (area transitions, skipped cutscenes) as one model of the whole picture: no fragments, no stepping at 30. Keep it at 1 |
+| `RX_VK_FSR_JITTER=0` | FSR 3.1 without its sub-pixel jitter (3.3.0): no effect layers dropping out for a frame. Remove it for the jitter |
+| `#RX_VK_REACTIVE_DETAIL=30` | How strongly thin streaks (rain, sparks) are kept crisp under FSR (3.3.0; 30 built in, `0` off). Lower it if thin effects flicker |
+| `#HOS_PS5_SAVE_PER_USER=1` | Remove the `#` for separate saves per PS5 user, all guests sharing one (3.3.0). Without it every user shares one save, as before |
+| `#RX_VK_MINIMAL_LOADSCREEN=1` | Remove the `#` for the minimal start-up screen: black with the game's Triforce loading icon in the corner (3.3.0) |
 
 The rest of each profile is marked "tested values, don't change": the memory settings (the texture reserve, whose 2048 crashes
 a base PS5, and the texture budget) and the performance settings this port's numbers were measured with.
@@ -418,9 +441,9 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
   handed to the GPU or to file reads is never touched. In early runs it gave back about 400 MB. (`HOS_PS5_ZERO_RECLAIM`)
 - **Cold-memory meter.** It measured how much game memory stays untouched for 1, 5 and 10 minutes, which is what showed
   that a swap file would pay off. (`HOS_PS5_COLD`)
-- **Texture reserve and budget.** 768 MB is always kept free for the game (1 GB before 2.0), the renderer's texture budget is 1,280 MB, and
-  textures are capped at 1024 texels. The 2048 cap is held in code, because it once crashed the whole console.
-  (`HOS_PS5_TEX_RESERVE_MB`, `RX_VK_VRAM_MB`, `RX_VK_TEX_MAX_DIM`)
+- **Texture reserve and budget.** 768 MB is always kept free for the game (1 GB before 2.0), the renderer's texture budget is 1,536 MB
+  (1,280 before 3.2.0), and textures are capped at 1536 texels (1024 before 3.2.0; built in since 3.3.0). Anything over
+  1536 is held back in code, because 2048 once crashed the whole console. (`HOS_PS5_TEX_RESERVE_MB`, `RX_VK_VRAM_MB`, `RX_VK_TEX_MAX_DIM`)
 - **Dedicated images only at about 1 MiB and up, and only while memory is short.** An "every image dedicated" experiment
   at 2 MiB and up once crashed the console into safe mode, so this rule is fixed.
 - **Textures don't age in pause and menu frames.** Opening the inventory no longer evicts the world's textures, which
@@ -456,6 +479,14 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
   overlapping memory-pool lookup and tracking (#3435) and merged readback refreshes (#3494).
 - **Built-in defaults** (2.0). The tested memory and performance values are set in the title itself, after
   `longshot_env.txt` is read and never over a line in it.
+- **Short-lived render targets in memory of their own** (3.3.0, `RTSMALL1`, Longshot Oberon in-house). The game gives each
+  character near the camera a shadow map whose size changes every frame, about 49 images made and destroyed a second.
+  Made between the frame's large targets, they left gaps those couldn't use: 31 blocks (496 MB) held 198 MB of images,
+  and the textures went without that ~300 MB (evicted and rebuilt all the time: the hitches). Targets under ~2 MB now go
+  to 8 MB blocks of their own. On the same route, frames over 40 ms went from 7.8 to 4.8 per 5 s with the 1536-texel
+  textures. (`RX_VK_TARGET_SMALL_POOL=0` turns it off)
+- **1536-texel textures built in** (3.3.0): a console whose `longshot_env.txt` lacked the line ran at 1024 unnoticed;
+  1536 is now the default without it. `RX_VK_TEX_MAX_DIM=1024` still lowers it.
 
 ### GPU: RADV on Oberon
 
@@ -498,6 +529,14 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
 - **Characters wait for their pipeline** (3.2.0, `RX_VK_CHAR_PIPE_SKIP=0`, Longshot Oberon in-house): a skinned draw is
   no longer skipped while its shader compiles, which flashed Link white/cyan on entering water. Plus a missing compute
   barrier in the mesh-fallback indirect conversion.
+- **Rain kept under FSR 3.1** (3.3.0, `REACTIVE5`, `RX_VK_REACTIVE_DETAIL`, Longshot Oberon in-house). The reactive mask
+  gives thin streaks that stand above their surroundings (rain, sparks) a strength of their own (30 built in), so FSR no
+  longer averages the graveyard's rain away. Broad layers (mist, water's surface, distant haze) keep the plain mask, so
+  nothing far away warps.
+- **Frame generation's fade model only for fades that move** (3.3.0, `FL3`, Longshot Oberon in-house). A dim that holds,
+  like the Temple of Time text box's spotlight, is no longer taken for a fade: the made frames' light shafts and walls
+  flickered at 30 Hz while the box was up. Fades that move (a skipped cutscene, an area's fade) keep it.
+- **FSR 3.1 without its jitter** (3.3.0, `RX_VK_FSR_JITTER=0` in the shipped `longshot_env.txt`). See [Known issues](#status-and-performance).
 
 ### CPU: the replay and the game's threads
 
@@ -521,6 +560,13 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
 - **Leaner replay** (3.2.0, ported from Longshot v4.1.0 / nightly-1356): lean descriptor pushes and bulk push-constant
   stores (#3048, #3328), a fast texture B-tree lookup (#3001), occlusion reports listed at submit time (#3493) and
   retired render targets cleaned up by the recorder (#3328).
+- **Cheaper uniform and write-back lookups** (3.3.0, ported from Longshot #2899 and #2952): eight uniform-buffer gaps kept
+  a thread instead of one (`RX_VK_UB_GAP8`), and a lock-free first check of the GPU-written pages
+  (`RX_VK_WB_LEARN_FAST`). Same answers, less work a draw.
+- **Movies decoded ahead** (3.3.0, `VAHEAD1`, `HOS_VIDEO_AHEAD`, Longshot Oberon in-house). The AV1 pictures were decoded
+  on the game's movie thread when it asked for one, so a slow picture (a cut, a fast pan) stopped the movie on it: the
+  title screen's ride stuttered at the same places every time. A thread of the decoder's own now keeps up to 8 pictures
+  ready (`HOS_VIDEO_AHEAD=0`: as before). The opening movie: 0 pictures skipped, the longest gap 39 ms.
 - **Adult Lost Woods sound crash** (3.2.0, Longshot #3474, `HOS_SOUND_QUEUE_LOCK`): the game's sound-stop queue is
   locked, so bursts of stopped sounds no longer corrupt its free list.
 - **Quiet log** (`HOS_KLOG=0`): only errors and crash lines go out.
@@ -549,6 +595,18 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
   Ganondorf cutscene stays in step. `HOS_MOVIE_SYNC=0` turns it off.
 - **Gyro aiming, Longshot's decomposition** (3.2.0, Longshot #2558): heading and tilt are taken apart and filtered
   (`HOS_MOTION_TAU`), so aiming no longer drifts diagonal.
+- **PS5 touchpad prompts** (3.3.0, reported by [@valerian-constantin](https://github.com/valerian-constantin) and
+  [@bluegaterune](https://github.com/bluegaterune)). The game's Minus prompts (the Threads of Time and others) show the
+  touchpad, not the Create button, and the Basic Controls page draws its touchpad, d-pad and L/R lines on the right
+  parts of the PS5 controller.
+- **Chinese, Japanese and Korean in the settings menu** (3.3.0, reported by [@Master-Leee](https://github.com/Master-Leee)):
+  Noto Sans CJK (OFL 1.1, `title/fonts/`), loaded only for the language in use.
+- **Separate saves per PS5 user** (3.3.0, opt-in, suggested by [@novais1st](https://github.com/novais1st)):
+  `HOS_PS5_SAVE_PER_USER=1` gives each console user saves of their own and all guests one shared save; the saves from
+  before go to the first user to start with it on. Off, every user shares one save, as before.
+- **Minimal start-up screen** (3.3.0, opt-in, `RX_VK_MINIMAL_LOADSCREEN=1`): the shader and pipeline start-up screen as
+  black with the game's own Triforce loading icon in the corner, like a console title. The icon is made from your game
+  file by the builder (`nx2/loading_icon.py` → `loading_icon.bin`) and never shipped.
 - **Black props fixed.** The shader translator's guest page table now starts at the PS5 heap's address (16 GB), so the
   black boxes and props and the missing grass are gone.
 
@@ -570,6 +628,8 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
   "Loading pipelines" 24 s at 0% → 12.7 s.
 - **macOS builder** (3.2.0, by [@yimengfan](https://github.com/yimengfan), #28; untested by me). `build.sh` runs on
   Apple Silicon macOS with Homebrew's LLVM/LLD; see [Build on macOS](#build-on-macos).
+- **The shipped `longshot_env.txt` on every build** (3.3.0): `build.sh` kept an existing one in `dist/`, so new
+  defaults never reached it (`longshot_env.previous.txt` keeps the one it replaces). `build.cmd` always did.
 - **The game file found for you** (2.0): the `.nup` beside `build.sh` / `build.cmd` when none is named, and on the
   console `oot.nup` in the title folder itself, besides PS5_Lichii's folders and `HOS_PS5_NUP`.
 
@@ -606,6 +666,11 @@ Each change was TESTED AND FIXED on its own, with a backup and an off switch, an
 | Blurry market textures | Thousands of textures made small a session | 2–3 GB of game memory pinned by GPU imports | 2 MB import pieces (2.0): 2 a session |
 | Heap growing with every area | ~100–130 MB more per new area | Pipelines and shader modules of every area visited kept | Areas left behind let go (2.0) |
 | Neighbouring-area preload loop | A reload loop at the Gerudo Valley gate | The preloaded neighbour's choice flickering | Longshot #1814 / #1870 and ReLink's "hold only a flip back" rule |
+| Hitches with 1536-texel textures (3.3.0) | ~8 frames over 40 ms every 5 s, textures evicted and rebuilt all the time | Short-lived render targets fragmented their 32 MB blocks: 496 MB of blocks for 198 MB of images | Small targets in blocks of their own (`RTSMALL1`): 4.8 per 5 s |
+| Title screen movie stuttering (3.3.0) | The ride across Hyrule Field stopped at the same places every time | The AV1 decode ran on the game's movie thread, a slow picture held it | Pictures decoded ahead on a thread of their own (`VAHEAD1`) |
+| Rain fading under FSR (3.3.0) | The graveyard's rain gone while the camera held still | Thin streaks gave a reactive mask of only 0.02–0.04 | A boost for thin streaks (`REACTIVE5`) |
+| Temple of Time text box flicker (3.3.0) | Light shafts and walls switching brightness every other frame | Frame generation's fade model applied to the box's uneven spotlight | Only fades that move use it (`FL3`) |
+| Sacred Realm water and platform flicker (3.3.0) | A glow layer gone every 3, 3, 4 frames | FSR 3.1's 10-step jitter: effect layers without the scene's jitter dropped in 3 of its steps | `RX_VK_FSR_JITTER=0`. Ruled out first: frame generation, the reactive mask, occlusion queries, the reflection cube, late light records, 30 vs 60 fps |
 
 Also measured and dropped, so nobody has to try them again: keeping textures longer (no gain), tiered texture shrinking
 (memory emergencies), a CPU core mask (9% slower), a descriptor fast path (not worth it).
@@ -614,13 +679,14 @@ Also measured and dropped, so nobody has to try them again: keeping textures lon
 
 ## Build from source
 
-The [release zip](#build-the-title) is this repository plus `deps/`. To build from a clone instead:
+The [release zip](#build-the-title) is this repository plus `deps/`. The build steps for every system are also in
+[HOW_TO_BUILD.md](HOW_TO_BUILD.md). To build from a clone instead:
 
 ```bash
 git clone https://github.com/rimidalv333/longshot-oberon.git
 cd longshot-oberon
 # take deps/ from the release zip of the same version (it holds the Linux and the Windows tools):
-unzip -q ../longshot-oberon-3.2.0.zip 'longshot_oberon/deps/*' -d /tmp/lo && mv /tmp/lo/longshot_oberon/deps .
+unzip -q ../longshot-oberon-3.3.0.zip 'longshot_oberon/deps/*' -d /tmp/lo && mv /tmp/lo/longshot_oberon/deps .
 bash build.sh /path/to/oot.nup    # or, on Windows, build.cmd
 ```
 
@@ -642,12 +708,13 @@ python3 -I nx2/nup.py oot.nup --only romfs --extract work/rx \
   --romfs-parts "Shader/,Layout2Shader/,Lib/,Movie/Ndve/,Effect/,Pack/ZsDic.pack.zs,System/Resource/,UI/Layout2Archive/,Font2/"
 python3 -I nx2/shader_census.py work/rx/romfs --out longshot_shaders.bin
 python3 -I nx2/prompt_assets.py --romfs work/rx/romfs --out prompts
+python3 -I -X utf8 nx2/loading_icon.py --romfs work/rx/romfs --out loading_icon.bin   # the opt-in start-up screen's icon
 # 3. compile and link: native floats for the game's code, the console profile and ThinLTO
 RX_FP_NATIVE=1 PS5_PGO=$PWD/ps5/profiles/vk.profdata PS5_VK_PGO=$PWD/ps5/profiles/vk.profdata PS5_VK_LTO=thin \
   python3 -I ps5/build.py --jobs 4
 ```
 
-Then copy `longshot_shaders.bin`, `prompts/` and the contents of `title/` into `dist/PPSA93339/`.
+Then copy `longshot_shaders.bin`, `prompts/`, `loading_icon.bin` and the contents of `title/` into `dist/PPSA93339/`.
 
 **Where things are**
 
@@ -676,13 +743,14 @@ Then copy `longshot_shaders.bin`, `prompts/` and the contents of `title/` into `
 
 | Project | By | What was taken and how it was used |
 |---|---|---|
-| [Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot) | MagicBeanDev and contributors | The base: renderer, runtime and lifter, merged at v3.0.0-rc.4 (`53f96d78`). Ported by hand since, through rc.6–rc.8, v3.0.0, v3.1, v3.2.0 and the nightlies up to nightly-805: #341, #391, #446, #472, #637, #903, #910, #923, #924, #936, #943, #952, #977, #1031, #1091, #1150, #1158, #1162, #1167, #1188, #1209, #1220, #1222, #1235, #1241–#1244, #1248, #1250, #1251, #1255, #1256, #1346, #1402, #1418, #1422, #1462, #1478, #1484, #1553, #1555, #1564, #1594, #1603, #1617, #1632, #1635, #1662, #1663, #1683, #1763, #1781, #1814, #1828, #1844, #1866, #1870, #2015, #2194, #2258, #2343, #2366; in 2.0: the exact ASTC decoder (#2314), the heap retry handing a full model heap's build to its parent (#2452), the static shadow map at reduced size (#1367, 75% on the PS5), command recordings handed over instead of copied (#1780), replay progress from the last timeline read (#1994), the background-bank throttle (#1642, included, off by default), and BC1 for finer opaque ASTC after #521's approach; in 3.2.0, from v4.1.0 / nightly-1356: #2558, #2810, #3001, #3048, #3259, #3328, #3435, #3438, #3474, #3493, #3494. Also its hot-function list, its button-prompt generator, and its Steam Deck findings (late readbacks, #238) |
+| [Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot) | MagicBeanDev and contributors | The base: renderer, runtime and lifter, merged at v3.0.0-rc.4 (`53f96d78`). Ported by hand since, through rc.6–rc.8, v3.0.0, v3.1, v3.2.0 and the nightlies up to nightly-805: #341, #391, #446, #472, #637, #903, #910, #923, #924, #936, #943, #952, #977, #1031, #1091, #1150, #1158, #1162, #1167, #1188, #1209, #1220, #1222, #1235, #1241–#1244, #1248, #1250, #1251, #1255, #1256, #1346, #1402, #1418, #1422, #1462, #1478, #1484, #1553, #1555, #1564, #1594, #1603, #1617, #1632, #1635, #1662, #1663, #1683, #1763, #1781, #1814, #1828, #1844, #1866, #1870, #2015, #2194, #2258, #2343, #2366; in 2.0: the exact ASTC decoder (#2314), the heap retry handing a full model heap's build to its parent (#2452), the static shadow map at reduced size (#1367, 75% on the PS5), command recordings handed over instead of copied (#1780), replay progress from the last timeline read (#1994), the background-bank throttle (#1642, included, off by default), and BC1 for finer opaque ASTC after #521's approach; in 3.2.0, from v4.1.0 / nightly-1356: #2558, #2810, #3001, #3048, #3259, #3328, #3435, #3438, #3474, #3493, #3494; in 3.3.0: #2899, #2952. Also its hot-function list, its button-prompt generator, and its Steam Deck findings (late readbacks, #238) |
 | [Hookshot](https://git.notrexed.dev/Hookshot/Hookshot) | NotRexed and contributors | Longshot's own upstream; the a64-kit lifter and runtime (TOTKPort). The OptimizeChangeBank heap retry (`55d68e8cd6`, `65c1998222`) |
 | [PS5_Hookshot](https://github.com/mihawk-99/PS5_Hookshot) | Mihawk-99 | The starting point: the first PS5 Hookshot release (`ps5-v0.1.0-beta.2`) and its PS5 build and link |
 | [PS5_Longshot](https://github.com/heydemoura/PS5_Longshot) | heydemoura and contributors; mutex index idea by iaminto (ProsperoHookshot) | Mutex index lookup (PR #75, `HOS_MUTEX_IX` in `host/nn_os_sync.c`, after iaminto's ProsperoHookshot `3ed454af`) |
 | [PS5_Grapnel](https://github.com/morpheus302/PS5_Grapnel/tree/v0.2.1) | [@morpheus302](https://github.com/morpheus302); mic `sceAudioIn` method by [@mihawk-99](https://github.com/mihawk-99) (`PS5_RetroArch`) | DualSense gyro motion controls (`hos_sdl_pad_has_sensor`, `hos_sdl_pad_sensor_enable`, `hos_sdl_pad_sensor` via `scePadSetMotionSensorState`, `host/posix/hos_sdl_ps5.c`) and DualSense microphone (`hos_sdl_mic_*` via `sceAudioIn`, `host/posix/ps5_mic.h`) |
 | macOS builder | [@yimengfan](https://github.com/yimengfan) | `build.sh` on Apple Silicon macOS: Homebrew LLVM/LLD, BSD tools, per-platform helper rebuilds (#28) |
 | Start-up loading | [@feliperugai](https://github.com/feliperugai) | Positioned reads of the pipeline notes and a moving bar on starts with the shaders ready (#26) |
+| Reports and suggestions for 3.3.0 | [@valerian-constantin](https://github.com/valerian-constantin), [@bluegaterune](https://github.com/bluegaterune), [@Master-Leee](https://github.com/Master-Leee), [@novais1st](https://github.com/novais1st) | The touchpad prompts, the Basic Controls page, the CJK menu fonts and separate saves per user; see [CONTRIBUTORS.md](CONTRIBUTORS.md) |
 | 5.1 surround audio (PS5) | [@mtp-24](https://github.com/mtp-24) | Native 5.1 surround sound on PS5 (`sceAudioOut` 8-channel port with stereo fold-down fallback) |
 | [PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan) | Mihawk-99, BlackBearReloaded | The Vulkan bring-up on the PS5: the RADV link recipe, the clang wrapper, the title converter, `libc.prx` |
 | [PS5_Mesa](https://github.com/mihawk-99/PS5_Mesa) | Mihawk-99, on Mesa | RADV, Mesa's Vulkan driver, built for the console (`0f86253`) |
@@ -702,6 +770,7 @@ Then copy `longshot_shaders.bin`, `prompts/` and the contents of `title/` into `
 | AMD FidelityFX SDK (FSR 3.1), FSR API headers | MIT | The upscaler and anti-aliasing |
 | Dear ImGui | MIT | The in-game menu, FPS counter, start screen |
 | Libertinus fonts | OFL 1.1 | The overlays' fallback font |
+| Noto Sans CJK (JP, SC, TC, KR) | OFL 1.1 | The settings menu in Japanese, Chinese and Korean (`title/fonts/`) |
 | Kenney Input Prompts | CC0 | The PS5, Xbox, Steam Deck and keyboard button prompts |
 | libopus 1.5.2 | BSD-3-Clause | The game's Opus audio |
 | zstd 1.5.7, zbic (Atmosphere-NX's ZBIC zstd) | BSD / GPLv2 | Game data and module decompression |

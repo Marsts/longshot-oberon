@@ -110,6 +110,9 @@ void upscaled(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh);
 /// the host this or vk_temporal.cpp's temporal_jitter_size, whichever upscaler draws
 uint32_t jitter_size(int axis);
 MkwVkJitter jitter_sample();
+/// (2026-12-13, RJIT1) the same sample with RX_VK_FSR_JITTER=0 too: the scene's size while FSR draws, for what needs the size
+/// and not the jitter (the reactive mask, vk_draw.cpp reactive_scene_draw)
+MkwVkJitter scene_sample();
 
 } // namespace fsr3_inputs
 } // namespace mkwvk

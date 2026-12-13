@@ -269,6 +269,27 @@ static int32_t mic_user(void) {   /* (player 1's: the user who started the title
     return sceUserServiceGetInitialUser(&user) >= 0 ? user : -1;
 }
 static int mic_player(void) { return (pad_players() & 1) != 0; }
+/* (2026-12-13, SAVE1) The user who started the title, for whose saves are used (host/nn_applet.c account_uid): their user id, or
+   -1 when the user service gives none; *guest 1 for a guest account (sceUserServiceIsGuestUser: an int result and the answer
+   through a pointer, as the service's other Is... calls; an answer neither 0 nor 1 is taken as no guest, and logged) */
+int sceUserServiceInitialize(const void *params);
+int sceUserServiceIsGuestUser(int32_t user_id, uint8_t *guest);
+int hos_ps5_save_user(int *guest) {
+    *guest = 0;
+    (void)sceUserServiceInitialize(NULL);   /* (already done by the pads' start: an error then, harmless) */
+    int32_t user = -1;
+    if (sceUserServiceGetInitialUser(&user) < 0 || user < 0) return -1;
+    /* (2026-12-13, SAVE1b) the console answered 0 and left the pointer's byte as it was (test-savefiles-guest.log): the answer is
+       the call's result, 1 a guest, 0 not. Both read: the pointer's byte when the call wrote it, else the result when it is 0 or
+       1; anything else (an error) no guest. Logged each start */
+    uint8_t g = 0xA5;
+    const int r = sceUserServiceIsGuestUser(user, &g);
+    if (g == 0 || g == 1) *guest = r >= 0 && g;
+    else if (r == 0 || r == 1) *guest = r;
+    hos_log("account: the user service's guest check for user %#x: %#x (%#x): %s", (unsigned)user, (unsigned)r, (unsigned)g,
+            *guest ? "a guest" : "not a guest");
+    return user;
+}
 static int mic_thread(void *(*main)(void *)) {   /* (once for the run: an ended thread's stack is not given back) */
     pthread_t t;
     pthread_attr_t a;

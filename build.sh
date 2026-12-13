@@ -26,7 +26,7 @@ ncores() { if command -v nproc > /dev/null 2>&1; then nproc; else sysctl -n hw.n
 export LC_ALL=C
 
 TITLE_ID=PPSA93339
-VERSION=3.2.0
+VERSION=3.3.0
 # (the game's program as the build lifts it, decompressed: the same from any good dump of 1.1.1)
 EXEFS_SHA256="2591fb99008d0814f8056c3f36b36790048ed857ff0ae2bb3a4c1e37b960a4de  main
 94c154d83cbaca00d092958cc2b3a0494d7308fe49de8cb33ece7e9e67303ea7  main.npdm
@@ -239,8 +239,22 @@ else
         rm -rf -- "$assets/prompts"
         note "warning: the button prompts were not made (the log: $logs/prompts.log)"
     fi
+    # (LOADICON2: the game's Triforce loading icon for the minimal start-up screen, RX_VK_MINIMAL_LOADSCREEN=1; none: that
+    # screen black alone)
+    "$python" -I -X utf8 nx2/loading_icon.py --romfs "$romfs" --out "$assets/loading_icon.bin" > "$logs/loading_icon.log" 2>&1 ||
+        note "warning: the loading icon was not made (the log: $logs/loading_icon.log)"
     rm -rf -- "$romfs"
     printf '%s\n' "$mark" > "$assets/.done"
+fi
+if [[ ! -f $assets/loading_icon.bin ]]; then   # (LOADICON2: assets made before it: its two files alone, a few seconds)
+    rm -rf -- "$root/work/icon-extract"
+    if "$python" -I -u -X utf8 nx2/nup.py "$game" --only romfs --extract "$root/work/icon-extract" \
+        --romfs-parts "Pack/ZsDic.pack.zs,UI/Layout2Archive/Common.Product.100.Nin_Ounce_NVN2.bntx.zs" > "$logs/loading_icon.log" 2>&1; then
+        found=$(find "$root/work/icon-extract" -maxdepth 3 -type d -name romfs | head -1)
+        [[ -n $found ]] && "$python" -I -X utf8 nx2/loading_icon.py --romfs "$found" --out "$assets/loading_icon.bin" >> "$logs/loading_icon.log" 2>&1
+    fi
+    [[ -f $assets/loading_icon.bin ]] && note "loading icon made" || note "warning: the loading icon was not made (the log: $logs/loading_icon.log)"
+    rm -rf -- "$root/work/icon-extract"
 fi
 
 step "the title: the game, the runtime and the renderer compiled and linked (30 to 90 minutes the first time)"
@@ -276,9 +290,20 @@ if [[ -d $root/assets/pipeline_states ]]; then
 fi
 rm -rf -- "$title/prompts" "$title/mods"
 [[ -d $assets/prompts ]] && cp -r -- "$assets/prompts" "$title/prompts" || note "no button prompts (see $logs/prompts.log): the game shows the Switch's"
+rm -f -- "$title/loading_icon.bin"
+[[ -f $assets/loading_icon.bin ]] && cp -- "$assets/loading_icon.bin" "$title/loading_icon.bin"
 cp -r -- "$root/title/mods" "$title/mods"
+rm -rf -- "$title/fonts"   # (CJK1: Noto Sans CJK for the menu in Japanese, Korean and Chinese; OFL, its licence beside them)
+[[ -d $root/title/fonts ]] && cp -r -- "$root/title/fonts" "$title/fonts"
 [[ -f $title/longshot_options.ini ]] || cp -- "$root/title/longshot_options.ini" "$title/"
-[[ -f $title/longshot_env.txt ]] || cp -- "$root/title/longshot_env.txt" "$title/"
+# (2026-12-13) the env file is the shipped one every build, as win_build.py does: kept when it was already there, it stayed at
+# 3.1.0's in dist/ and the build's new defaults and switches (RX_VK_TEX_MAX_DIM=1536, the opt-ins) never reached the console.
+# One edited by hand is kept beside it as longshot_env.previous.txt
+if [[ -f $title/longshot_env.txt ]] && ! cmp -s -- "$title/longshot_env.txt" "$root/title/longshot_env.txt"; then
+    cp -- "$title/longshot_env.txt" "$title/longshot_env.previous.txt"
+    note "longshot_env.txt replaced by the shipped one; the one there before: longshot_env.previous.txt"
+fi
+cp -- "$root/title/longshot_env.txt" "$title/"
 if [[ -n $out ]]; then
     mkdir -p -- "$out"
     rm -rf -- "${out:?}/$TITLE_ID"

@@ -307,10 +307,14 @@ PICTURE_BUTTONS = {"east": (869, 227, 31), "south": (800, 286, 31), "north": (80
 # (nx2/prompt_faces.py): each line's texture, bar (0 left, 1 right), row (its top; 6 pixels thick) and end: a Switch button (the
 # part of the pad input bound to it: one line per pad input, chosen by the controls; a face button or the d-pad: a frame round the
 # group, as the game's round its face buttons, the label's icon telling which) or a pad input (fixed: the sticks)
-GUIDES = ("ControllerGuide_Pro_00", "ControllerGuide_Pro_01")
+# (2026-12-13, TPAD2) all five of the page's textures: _02 (ZR's line), _03 (the d-pad's frame and the line from its labels) and
+# _04 (L's and R's) were the game's as they are, drawn for the Pro Controller: on a DualSense or DualShock 4 the d-pad's frame was
+# round the left stick, where the Pro has its d-pad
+GUIDES = ("ControllerGuide_Pro_00", "ControllerGuide_Pro_01", "ControllerGuide_Pro_02", "ControllerGuide_Pro_03",
+          "ControllerGuide_Pro_04")
 GUIDE_SCALE, GUIDE_AT, BARS = 1.1136, (131.3, 462.6), (147, 1407)
 GUIDE_LINES = [(0, 0, 333, "zl"), (1, 0, 561, "minus"), (0, 0, 667, "lstick"), (0, 1, 558, "plus"), (0, 1, 713, "a"),
-               (0, 1, 1225, "rstick")]
+               (0, 1, 1225, "rstick"), (2, 1, 333, "zr"), (3, 0, 1017, "left"), (4, 0, 447, "l"), (4, 1, 446, "r")]
 
 
 def bntx_textures(b):
