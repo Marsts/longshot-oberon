@@ -56,7 +56,17 @@ done
 "$sdk/bin/llvm-objcopy" "${heap_redefs[@]}" "$work/link/heapwrap/heap_wrap.o" "$work/link/obj/heap_wrap_ps5w.o"
 # shellcheck source=/dev/null
 source "$vulkan/tools/radv-link.sh"
-radv_link_recipe "$vulkan" "$sdk" "$archive" || exit 2
+# (macOS) Homebrew's clang does not ship the Linux-target compiler-rt archive radv-link.sh expects;
+# fall back to the one bundled in deps/llvm/ when available (works with both patched and unpatched radv-link.sh)
+builtins_fallback="$deps/llvm/lib/clang/18/lib/linux/libclang_rt.builtins-x86_64.a"
+if [[ ! -f "$("$PS5_CLANG" --print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64.a" && -f $builtins_fallback ]]; then
+    export PS5_CLANG_BUILTINS="$builtins_fallback"
+    printf '#!/bin/sh\necho "%s"\n' "$deps/llvm/lib/clang/18" > "$work/link/clang-resdir"
+    chmod +x "$work/link/clang-resdir"
+    PS5_CLANG="$work/link/clang-resdir" radv_link_recipe "$vulkan" "$sdk" "$archive" || exit 2
+else
+    radv_link_recipe "$vulkan" "$sdk" "$archive" || exit 2
+fi
 radv_link_flags+=(--wrap=radv_ps5_sleep_us)   # (WS1: host/ps5/win32_ps5.c, RADV_PS5_WAIT_SLEEP_US)
 # (base PS5) native thread-local storage (ps5/build.py PS5_NATIVE_TLS, on unless 0): the layout with a PT_TLS header and
 # .tdata inside the data segment's stored bytes (ps5/tools/ps5-pie-tls.ld says why); PS5_Vulkan's own layout otherwise

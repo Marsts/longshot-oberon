@@ -3,6 +3,13 @@
 People who reported, suggested or contributed changes to Longshot Oberon, by release. The upstream projects this port
 builds on are credited in the README.
 
+## Unreleased
+
+| Contributor | Contribution |
+| --- | --- |
+| [@Master-Leee](https://github.com/Master-Leee) | Reported stale `prompts/` not regenerating when reusing `work/` across upgrades (#31) and requested incremental reuse of `work/` across releases (#41) |
+| [@fernandowiek](https://github.com/fernandowiek) | Clarified Apple Silicon macOS build setup (Python 3.12 `.venv`, Mach-O `ps5-native-tool`, and Homebrew LLVM `libclang_rt.builtins-x86_64.a` fallback, #38) |
+
 ## 3.3.0
 
 | Contributor | Contribution |

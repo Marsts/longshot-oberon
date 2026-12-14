@@ -46,22 +46,25 @@ on a command line: `build.cmd D:\Games\oot.nup --jobs 3`.
 
 ## macOS (Apple Silicon)
 
-A community contribution (@yimengfan), tested by its author; Linux/WSL and Windows are the tested builders.
+Community-maintained and **unconfirmed/untested by the maintainer**; Linux/WSL and Windows are the tested builders. Allow 10 GB of free disk space and
+30–120 minutes for the first build.
 
 ```bash
 brew install llvm lld coreutils python@3.12
-unzip longshot-oberon-3.3.0.zip && cd longshot_oberon
-python3 -m pip install -r requirements.txt
+unzip longshot-oberon-3.3.0.zip
+cd longshot_oberon
+"$(brew --prefix python@3.12)/bin/python3.12" -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+bash build.sh "/path/to/your/oot.nup"
 ```
 
-`deps/llvm` and `deps/python` are Linux binaries and are not used; the PS5 SDK, PS5_Vulkan, FFmpeg and zstd still come
-from the zip. PS5_Vulkan's `ps5-native-tool` is needed as a Mach-O binary: put one at
-`deps/PS5_Vulkan/build/host/ps5-native-tool` (a macOS build of [PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan)
-makes one) or name it with `PS5_NATIVE_TOOL`. Then:
+`deps/llvm` and `deps/python` are Linux binaries and are not executed on macOS (only the bundled
+`libclang_rt.builtins-x86_64.a` archive is reused at link time); the PS5 SDK, PS5_Vulkan, FFmpeg and zstd still come
+from the zip. `build.sh` automatically uses `.venv/bin/python` when present (or `PS5_PYTHON` if set), builds a Mach-O
+`work/tools/ps5-native-tool` from the bundled `deps/PS5_Vulkan/tooling/native` sources if needed (or uses
+`PS5_NATIVE_TOOL` if set), and compiles `zbic.so` and `liba64emit.so` on first use.
 
-```bash
-bash build.sh /path/to/oot.nup
-```
+The finished title is in `dist/PPSA93339`. The build resumes completed work if interrupted; run the same command again.
 
 ## Put it on the console
 
@@ -75,10 +78,13 @@ start or two after that can show a black title screen: press a button, or close 
 
 ## Updating from an earlier release
 
-Build from a **fresh unzip** of the new release zip. On the console, keep your `cache/` folder (the shader stamp
-`2ad58d0865030a27` is unchanged) and your saves, replace the rest of the title folder with the new `dist/PPSA93339`,
-including `longshot_env.txt`. Your `longshot_options.ini` can stay. If you keep your own `longshot_env.txt`, compare it
-with the shipped one first: the builder leaves the one it replaced in `dist/` as `longshot_env.previous.txt`.
+You **do not** need to re-extract or recompile the whole game when updating:
+
+1. Unzip the new release into a fresh folder (or over your previous folder).
+2. If you unzipped into a fresh folder, move or copy your previous `work/` folder (and `oot.nup`) into the new `longshot_oberon/` folder before building.
+3. Run `build.sh` or `build.cmd` as usual. Anything unchanged (`work/lift/`, `work/assets/longshot_shaders.bin`, and compiled game chunks) is reused automatically; only changed source files, updated prompts/assets, and the link run again (usually a few minutes).
+
+On the console, keep your `cache/` folder (the shader stamp `2ad58d0865030a27` is unchanged) and your saves, and replace the rest of the title folder with the new `dist/PPSA93339`, including `longshot_env.txt`, `fonts/`, and `prompts/`. Your `longshot_options.ini` can stay. If you keep your own `longshot_env.txt`, compare it with the shipped one first: the builder leaves the one it replaced in `dist/` as `longshot_env.previous.txt`.
 
 Everything in `dist/PPSA93339` that was made from your game (`eboot.bin`, `image.bin`, `longshot_shaders.bin`,
 `prompts/`, `loading_icon.bin`) is yours alone: don't share it.

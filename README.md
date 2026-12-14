@@ -235,30 +235,26 @@ when you run it again. From the same zip and game file, `build.cmd` and `build.s
 
 ### Build on macOS
 
-The same release zip builds on Apple Silicon macOS, with Homebrew's toolchain in place of `deps/`'s Linux binaries. The
-PS5 payload SDK, PS5_Vulkan, FFmpeg and zstd still come from the zip; `deps/llvm` and `deps/python` are not used.
+Community-maintained and **unconfirmed/untested by the maintainer** (Linux/WSL and Windows are the tested builders). The same release zip builds on Apple Silicon macOS using Homebrew's toolchain instead of the Linux binaries in `deps/`.
+The PS5 payload SDK, PS5_Vulkan, FFmpeg and zstd still come from the zip. Allow 10 GB of free disk space and
+30–120 minutes for the first build.
 
 ```bash
 brew install llvm lld coreutils python@3.12
-python3 -m pip install -r requirements.txt      # capstone, unicorn, numpy, zstandard, lz4, and the prompt tools
-```
-
-PS5_Vulkan's `ps5-native-tool` is the one helper the zip carries only as a Linux binary. Put a Mach-O build of it at
-`deps/PS5_Vulkan/build/host/ps5-native-tool` (a macOS build of [PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan)
-makes one) or name it with `PS5_NATIVE_TOOL`; `build.sh` stops with a message when the one it finds is not a Mach-O
-binary. `zbic.so` and `liba64emit.so` need nothing: they are built from source on first use, whenever the library in the
-tree cannot be loaded on this machine (`nx2/zbic.py`, `third_party/a64-kit/lift/build_emit.py`).
-
-Then, as on Linux:
-
-```bash
-bash build.sh /path/to/oot.nup
+unzip longshot-oberon-3.3.0.zip
+cd longshot_oberon
+"$(brew --prefix python@3.12)/bin/python3.12" -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt      # capstone, unicorn, numpy, zstandard, lz4, and the prompt tools
+bash build.sh "/path/to/your/oot.nup"
 ```
 
 `build.sh` finds Homebrew's `clang`, `llvm-ar`, `llvm-objcopy`, `llvm-profdata` and `lld` itself, sets `SDKROOT`
-from `xcrun` so that clang finds the macOS SDK, and takes
-`PS5_CLANG`, `PS5_LLVM_BIN` or `PS5_PYTHON` when set. It also uses `gsha256sum` (coreutils) in place of `sha256sum`,
-`sysctl` for the cores and the memory, and BSD `stat`. The result is the same `dist/PPSA93339` the other two build.
+from `xcrun`, picks up `.venv/bin/python` automatically (or `PS5_PYTHON` if set), and builds a Mach-O
+`work/tools/ps5-native-tool` from the bundled `deps/PS5_Vulkan/tooling/native` sources automatically when the bundled
+binary is Linux ELF (or uses `PS5_NATIVE_TOOL` if set). `zbic.so` and `liba64emit.so` are also built from source on
+first use, and `ps5/tools/link.sh` falls back to the bundled `libclang_rt.builtins-x86_64.a` when Homebrew Clang does
+not ship the Linux-target archive. The result is the same `dist/PPSA93339` the other two builders produce. For more
+options and troubleshooting, see [HOW_TO_BUILD.md](HOW_TO_BUILD.md).
 
 ### Put it on the console
 

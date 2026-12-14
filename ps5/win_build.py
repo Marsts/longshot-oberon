@@ -29,6 +29,11 @@ EXEFS_SHA256 = {
     "subsdk0": "0d32c4bdbcfcfa1c4110c37eff18eaf70061a55090b7fedc741a2e37224065ba",
 }
 ROMFS_PARTS = "Shader/,Layout2Shader/,Lib/,Movie/Ndve/,Effect/,Pack/ZsDic.pack.zs,System/Resource/,UI/Layout2Archive/,Font2/"
+PROMPT_ROMFS_PARTS = ("Pack/ZsDic.pack.zs,System/Resource/,"
+                      "UI/Layout2Archive/Common.Product.100.Nin_Ounce_NVN2.bntx.zs,"
+                      "UI/Layout2Archive/Common.Product.100.Nin_Ounce_NVN2.blarc.zs,"
+                      "Font2/Scalable/External.Nin_Ounce_NVN2.bfotf.zs,"
+                      "Font2/Scalable/ClarimoUDPE-DemiBold.Nin_Ounce_NVN2.bfotf.zs")
 T0 = time.time()
 
 
@@ -99,6 +104,20 @@ def loading_icon(romfs, assets, env, append=False):
         r = subprocess.run([sys.executable, "-I", "-X", "utf8", "nx2/loading_icon.py", "--romfs", romfs, "--out",
                             os.path.join(assets, "loading_icon.bin")], stdout=f, stderr=subprocess.STDOUT, env=env)
     note("loading icon made" if r.returncode == 0 else "warning: the loading icon was not made (the log: work/logs/loading_icon.log)")
+    return r.returncode == 0
+
+
+def prompt_scripts_hash():
+    """(UPGRADE1) short digest of every prompt generator script and PNG override so an update regenerates prompts/"""
+    files = ["nx2/prompt_assets.py", "nx2/prompt_faces.py", "nx2/prompt_draw.py", "nx2/prompt_keys.py", "host/prompts.c"]
+    faces_dir = os.path.join(ROOT, "nx2", "prompt_faces")
+    if os.path.isdir(faces_dir):
+        for base, _, names in sorted(os.walk(faces_dir)):
+            for n in sorted(names):
+                if n.endswith(".png"):
+                    files.append(os.path.relpath(os.path.join(base, n), ROOT).replace(os.sep, "/"))
+    return hashlib.sha256("".join(sha256(os.path.join(ROOT, *f.split("/"))) + "  " + f + "\n"
+                                  for f in files).encode()).hexdigest()[:16]
 
 
 def main():
@@ -176,7 +195,9 @@ def main():
     step("your game file")
     check = os.path.join(ROOT, "work", ".nup-checked")
     st = os.stat(game)
-    mark = "%d %d %s" % (st.st_size, int(st.st_mtime), game)
+    # (UPGRADE1: nup_id omits the file path so reusing work/ after moving or unzipping a new release does not re-extract)
+    nup_id = "%d %d" % (st.st_size, int(st.st_mtime))
+    mark = "%s %s" % (nup_id, game)
     if a.skip_hash_check:
         note("not checked (--skip-hash-check)")
     elif os.path.exists(check) and open(check).read().strip() == mark:
@@ -198,12 +219,14 @@ def main():
 
     step("the game's program: read out of the .nup and translated to C (5 to 15 minutes)")
     lift_files = ("nx2/lift.py", "nx2/oot_patches.py", "nx2/split_hot.py", "ps5/profiles/hot_funcs_longshot_v3.txt")
-    lift_mark = mark + " " + hashlib.sha256("".join(sha256(os.path.join(ROOT, *f.split("/"))) + "  " + f + "\n"
-                                                    for f in lift_files).encode()).hexdigest()[:16]
+    lift_hash = hashlib.sha256("".join(sha256(os.path.join(ROOT, *f.split("/"))) + "  " + f + "\n"
+                                       for f in lift_files).encode()).hexdigest()[:16]
+    lift_mark = nup_id + " " + lift_hash
     done_file = os.path.join(ROOT, "work", "lift", ".done")
+    lift_done = open(done_file).read().strip() if os.path.exists(done_file) else ""
     if os.path.isfile(os.path.join(ROOT, "work", "lift", "sa", "gen", "a64_table.c")) and \
             os.path.isfile(os.path.join(ROOT, "work", "lift", "sa", "image", "image.bin")) and \
-            os.path.exists(done_file) and open(done_file).read().strip() == lift_mark:
+            (lift_done == lift_mark or (lift_done.startswith(nup_id + " ") and lift_done.endswith(" " + lift_hash))):
         note("done already, from this file")
     else:
         if os.path.exists(done_file):
@@ -231,8 +254,18 @@ def main():
     romfs = os.path.join(ROOT, "work", "romfs")
     assets = os.path.join(ROOT, "work", "assets")
     adone = os.path.join(assets, ".done")
-    if os.path.isfile(os.path.join(assets, "longshot_shaders.bin")) and os.path.exists(adone) and open(adone).read().strip() == mark:
-        note("done already, from this file")
+    pdone = os.path.join(assets, ".prompts.done")
+    idone = os.path.join(assets, ".loading_icon.done")
+    # (UPGRADE1: shader list, button prompts and loading icon each carry their own script stamp, so an upgrade that updates
+    # prompts or the loading icon regenerates only those in seconds instead of keeping stale assets or re-extracting Shader/)
+    shader_hash = sha256(os.path.join(ROOT, "nx2", "shader_census.py"))[:16]
+    assets_mark = nup_id + " " + shader_hash
+    prompts_mark = nup_id + " " + prompt_scripts_hash()
+    icon_mark = nup_id + " " + sha256(os.path.join(ROOT, "nx2", "loading_icon.py"))[:16]
+    assets_done = open(adone).read().strip() if os.path.exists(adone) else ""
+    if os.path.isfile(os.path.join(assets, "longshot_shaders.bin")) and \
+            (assets_done == assets_mark or (shader_hash == "7b231b8ec607c26a" and assets_done.startswith(nup_id + " "))):
+        note("shader list done already, from this file")
     else:
         rmtree(assets)
         rmtree(romfs)
@@ -262,24 +295,61 @@ def main():
             r = subprocess.run([python, "-I", "-X", "utf8", "nx2/prompt_assets.py", "--romfs", romfs, "--out",
                                 os.path.join(assets, "prompts")], stdout=f, stderr=subprocess.STDOUT, env=env)
         if r.returncode == 0:
+            with open(pdone, "w") as f:
+                f.write(prompts_mark + "\n")
             note("button prompts made")
         else:
             rmtree(os.path.join(assets, "prompts"))
+            rmtree(pdone)
             note("warning: the button prompts were not made (the log: work/logs/prompts.log)")
-        loading_icon(romfs, assets, env)   # (LOADICON2)
+        if loading_icon(romfs, assets, env):   # (LOADICON2)
+            with open(idone, "w") as f:
+                f.write(icon_mark + "\n")
+        else:
+            rmtree(idone)
         rmtree(romfs)
         with open(adone, "w") as f:
-            f.write(mark + "\n")
-    if not os.path.isfile(os.path.join(assets, "loading_icon.bin")):   # (LOADICON2: assets made before it: its two files alone)
+            f.write(assets_mark + "\n")
+    prompts_done = open(pdone).read().strip() if os.path.exists(pdone) else ""
+    if not os.path.isfile(os.path.join(assets, "prompts", "External.bfotf")) or prompts_done != prompts_mark:   # (UPGRADE1)
+        extract = os.path.join(ROOT, "work", "prompts-extract")
+        rmtree(extract)
+        rmtree(os.path.join(assets, "prompts"))
+        rmtree(pdone)
+        os.makedirs(assets, exist_ok=True)
+        with open(os.path.join(ROOT, "work", "logs", "prompts.log"), "w", newline="\n") as f:
+            r = subprocess.run([python, "-I", "-u", "-X", "utf8", "nx2/nup.py", game, "--only", "romfs", "--extract", extract,
+                                "--romfs-parts", PROMPT_ROMFS_PARTS], stdout=f, stderr=subprocess.STDOUT, env=env)
+        found = next((os.path.join(b, "romfs") for b, d, _ in os.walk(extract) if "romfs" in d), None) if r.returncode == 0 else None
+        if found:
+            with open(os.path.join(ROOT, "work", "logs", "prompts.log"), "a", newline="\n") as f:
+                r = subprocess.run([python, "-I", "-X", "utf8", "nx2/prompt_assets.py", "--romfs", found, "--out",
+                                    os.path.join(assets, "prompts")], stdout=f, stderr=subprocess.STDOUT, env=env)
+            if r.returncode == 0:
+                with open(pdone, "w") as f:
+                    f.write(prompts_mark + "\n")
+                note("button prompts made")
+            else:
+                rmtree(os.path.join(assets, "prompts"))
+                note("warning: the button prompts were not made (the log: work/logs/prompts.log)")
+        else:
+            note("warning: the button prompts were not made (the log: work/logs/prompts.log)")
+        rmtree(extract)
+    icon_done = open(idone).read().strip() if os.path.exists(idone) else ""
+    if not os.path.isfile(os.path.join(assets, "loading_icon.bin")) or icon_done != icon_mark:   # (LOADICON2/UPGRADE1)
         extract = os.path.join(ROOT, "work", "icon-extract")
         rmtree(extract)
+        rmtree(idone)
+        os.makedirs(assets, exist_ok=True)
         with open(os.path.join(ROOT, "work", "logs", "loading_icon.log"), "w", newline="\n") as f:
             r = subprocess.run([python, "-I", "-u", "-X", "utf8", "nx2/nup.py", game, "--only", "romfs", "--extract", extract,
                                 "--romfs-parts", "Pack/ZsDic.pack.zs,UI/Layout2Archive/Common.Product.100.Nin_Ounce_NVN2.bntx.zs"],
                                stdout=f, stderr=subprocess.STDOUT, env=env)
         found = next((os.path.join(b, "romfs") for b, d, _ in os.walk(extract) if "romfs" in d), None) if r.returncode == 0 else None
         if found:
-            loading_icon(found, assets, env, append=True)
+            if loading_icon(found, assets, env, append=True):
+                with open(idone, "w") as f:
+                    f.write(icon_mark + "\n")
         else:
             note("warning: the loading icon was not made (the log: work/logs/loading_icon.log)")
         rmtree(extract)
@@ -329,18 +399,24 @@ def main():
     rmtree(os.path.join(title, "framegen"))
     if os.path.isdir(os.path.join(assets, "prompts")):
         shutil.copytree(os.path.join(assets, "prompts"), os.path.join(title, "prompts"))
+    else:
+        note("no button prompts (see work/logs/prompts.log): the game shows the Switch's")
     if os.path.exists(os.path.join(title, "loading_icon.bin")):
         os.remove(os.path.join(title, "loading_icon.bin"))
     if os.path.isfile(os.path.join(assets, "loading_icon.bin")):   # (LOADICON2)
         shutil.copyfile(os.path.join(assets, "loading_icon.bin"), os.path.join(title, "loading_icon.bin"))
-    else:
-        note("no button prompts (see work/logs/prompts.log): the game shows the Switch's")
     shutil.copytree(os.path.join(ROOT, "title", "mods"), os.path.join(title, "mods"))
     rmtree(os.path.join(title, "fonts"))   # (CJK1: Noto Sans CJK for the menu in Japanese, Korean and Chinese; OFL)
     if os.path.isdir(os.path.join(ROOT, "title", "fonts")):
         shutil.copytree(os.path.join(ROOT, "title", "fonts"), os.path.join(title, "fonts"))
-    for f in ("longshot_options.ini", "longshot_env.txt"):
-        shutil.copyfile(os.path.join(ROOT, "title", f), os.path.join(title, f))
+    if not os.path.isfile(os.path.join(title, "longshot_options.ini")):
+        shutil.copyfile(os.path.join(ROOT, "title", "longshot_options.ini"), os.path.join(title, "longshot_options.ini"))
+    dst_env = os.path.join(title, "longshot_env.txt")
+    src_env = os.path.join(ROOT, "title", "longshot_env.txt")
+    if os.path.isfile(dst_env) and open(dst_env, "rb").read() != open(src_env, "rb").read():
+        shutil.copyfile(dst_env, os.path.join(title, "longshot_env.previous.txt"))
+        note("longshot_env.txt replaced by the shipped one; the one there before: longshot_env.previous.txt")
+    shutil.copyfile(src_env, dst_env)
     if a.out:
         out = os.path.join(os.path.abspath(a.out), TITLE_ID)
         rmtree(out)

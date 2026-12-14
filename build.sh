@@ -121,14 +121,29 @@ else
     export PS5_CLANG="$deps/llvm/bin/clang" LLVM_CONFIG="$deps/llvm/bin/llvm-config"
 fi
 export PS5_PAYLOAD_SDK="$deps/ps5-payload-sdk" PS5_VULKAN="$deps/PS5_Vulkan" PS5_MIHAWKGEN="$deps/PS5_MihawkGen"
-# (macOS) PS5_Vulkan's ps5-native-tool in the release zip is a Linux binary: a Mach-O build of it is needed (PS5_Vulkan
-# on macOS, or the Longshot Plus Apple Silicon builder)
+# (macOS) PS5_Vulkan's ps5-native-tool in the release zip is a Linux binary: build a Mach-O copy from the bundled
+# sources into work/tools/ps5-native-tool automatically when needed, unless PS5_NATIVE_TOOL or the bundled one is Mach-O
 if [[ -n $is_macos ]]; then
     native_tool=${PS5_NATIVE_TOOL:-$deps/PS5_Vulkan/build/host/ps5-native-tool}
+    if [[ -z ${PS5_NATIVE_TOOL:-} ]] && { [[ ! -f $native_tool ]] || ! file -b -- "$native_tool" | grep -q Mach-O; }; then
+        native_tool="$root/work/tools/ps5-native-tool"
+        if [[ ! -x $native_tool ]] || ! file -b -- "$native_tool" | grep -q Mach-O; then
+            native_src="$deps/PS5_Vulkan/tooling/native"
+            [[ -f $native_src/native_app_builder.cpp ]] ||
+                die "macOS: PS5_Vulkan's ps5-native-tool is missing and its sources are not in $native_src: set PS5_NATIVE_TOOL to a Mach-O build of it"
+            mkdir -p "$root/work/tools"
+            note "building Mach-O ps5-native-tool from bundled PS5_Vulkan sources"
+            run native-tool "$llvm_bin/clang++" -std=c++20 -O2 -I"$native_src" \
+                "$native_src/native_app_builder.cpp" "$native_src/elf_object.cpp" \
+                "$native_src/sce_module_writer.cpp" "$native_src/self_container.cpp" \
+                -lz -o "$native_tool"
+        fi
+    fi
     [[ -f $native_tool ]] ||
         die "macOS: PS5_Vulkan's ps5-native-tool is missing: set PS5_NATIVE_TOOL to a Mach-O build of it"
     file -b -- "$native_tool" | grep -q Mach-O ||
         die "macOS: $native_tool is not a Mach-O build (the zip carries a Linux one): set PS5_NATIVE_TOOL to a Mach-O ps5-native-tool"
+    export PS5_NATIVE_TOOL="$native_tool"
 fi
 export PS5_DEPS="$deps" LONGSHOT_VERSION="oberon-$VERSION"
 # (2026-11-27) The settings this release is built and tested with, as build.cmd sets them: the lifted code's floats as host
@@ -137,7 +152,13 @@ export PS5_DEPS="$deps" LONGSHOT_VERSION="oberon-$VERSION"
 export RX_FP_NATIVE="${RX_FP_NATIVE-1}" PS5_PGO="${PS5_PGO-$root/ps5/profiles/vk.profdata}"
 unset PYTHONPATH PYTHONHOME
 if [[ -n $is_macos ]]; then
-    python=${PS5_PYTHON:-python3}
+    if [[ -n ${PS5_PYTHON:-} ]]; then
+        python=$PS5_PYTHON
+    elif [[ -x $root/.venv/bin/python ]]; then
+        python="$root/.venv/bin/python"
+    else
+        python=python3
+    fi
     command -v "$python" > /dev/null 2>&1 || die "macOS: python3 is needed: brew install python@3.12"
     "$python" -c 'import capstone, unicorn, numpy, zstandard, lz4' 2> /dev/null ||
         die "macOS: $python lacks the build's packages: $python -m pip install -r requirements.txt"
@@ -163,7 +184,9 @@ note "ok: $(ncores) cores, $mem_gb GB of memory, $jobs files at once (--jobs)"
 step "your game file"
 check="$root/work/.nup-checked"
 # (macOS) stat's Linux spelling is -c; the system one is BSD stat, whose is -f
-if [[ -n $is_macos ]]; then mark="$(stat -f '%z %m' -- "$game") $game"; else mark="$(stat -c '%s %Y' -- "$game") $game"; fi
+# (UPGRADE1: nup_id omits the file path so reusing work/ after moving or unzipping a new release does not re-extract)
+if [[ -n $is_macos ]]; then nup_id="$(stat -f '%z %m' -- "$game")"; else nup_id="$(stat -c '%s %Y' -- "$game")"; fi
+mark="$nup_id $game"
 if [[ -n $skip_hash ]]; then
     note "not checked: this build runs with --skip-hash-check by default (3.0.0). If the game crashes or shows wrong"
     note "pictures, check your dump first."
@@ -187,10 +210,12 @@ exefs_ok() {   # the extracted program is the one this build is for
 step "the game's program: read out of the .nup and translated to C (5 to 15 minutes)"
 # (LF1: the lift's passes and their switches are in the key too, so OOT_LIFT_FAST or an A64_* change translates the game again)
 lift_env=$(env | grep -E '^(OOT_LIFT_FAST|A64_[A-Z0-9_]+)=' | LC_ALL=C sort | tr '\n' ' ' || true)
-lift_mark="$mark $( (sha256sum nx2/lift.py nx2/oot_patches.py nx2/split_hot.py ps5/profiles/hot_funcs_longshot_v3.txt \
+lift_hash=$( (sha256sum nx2/lift.py nx2/oot_patches.py nx2/split_hot.py ps5/profiles/hot_funcs_longshot_v3.txt \
     nx2/fastfp.py nx2/fastvec.py nx2/vecfp.py nx2/fpxkeep.py nx2/cmpflags.py nx2/guest_locals.py nx2/lift_fast.py \
-    nx2/ran_funcs.txt; printf '%s\n' "$lift_env") | sha256sum | cut -c1-16)"
-if [[ -f work/lift/sa/gen/a64_table.c && -f work/lift/sa/image/image.bin && $(cat work/lift/.done 2> /dev/null) == "$lift_mark" ]]; then
+    nx2/ran_funcs.txt; printf '%s\n' "$lift_env") | sha256sum | cut -c1-16)
+lift_mark="$nup_id $lift_hash"
+lift_done=$(cat work/lift/.done 2> /dev/null || true)
+if [[ -f work/lift/sa/gen/a64_table.c && -f work/lift/sa/image/image.bin && ( $lift_done == "$lift_mark" || ( $lift_done == "$nup_id "* && $lift_done == *" $lift_hash" ) ) ]]; then
     note "done already, from this file"
 else
     rm -f work/lift/.done
@@ -216,8 +241,18 @@ fi
 step "the game's shader list and button prompts, from its files (5 to 10 minutes)"
 romfs="$root/work/romfs"
 assets="$root/work/assets"
-if [[ -f $assets/longshot_shaders.bin && $(cat "$assets/.done" 2> /dev/null) == "$mark" ]]; then
-    note "done already, from this file"
+# (UPGRADE1: shader list, button prompts and loading icon each carry their own script stamp, so an upgrade that updates
+# prompts or the loading icon regenerates only those in seconds instead of keeping stale 3.2.0 assets or re-extracting Shader/)
+shader_hash=$(sha256sum nx2/shader_census.py | cut -c1-16)
+assets_mark="$nup_id $shader_hash"
+prompts_hash=$( (sha256sum nx2/prompt_assets.py nx2/prompt_faces.py nx2/prompt_draw.py nx2/prompt_keys.py host/prompts.c; \
+    find nx2/prompt_faces -type f -name '*.png' 2> /dev/null | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done) | sha256sum | cut -c1-16)
+prompts_mark="$nup_id $prompts_hash"
+icon_hash=$(sha256sum nx2/loading_icon.py | cut -c1-16)
+icon_mark="$nup_id $icon_hash"
+assets_done=$(cat "$assets/.done" 2> /dev/null || true)
+if [[ -f $assets/longshot_shaders.bin && ( $assets_done == "$assets_mark" || ( $shader_hash == 7b231b8ec607c26a && $assets_done == "$nup_id "* ) ) ]]; then
+    note "shader list done already, from this file"
 else
     rm -rf -- "$assets" "$romfs"
     mkdir -p "$assets"
@@ -234,24 +269,50 @@ else
     run shader-list "$python" -I -X utf8 nx2/shader_census.py "$romfs" --out "$assets/longshot_shaders.bin"
     # (without the prompts the game is built all the same and shows the Switch's icons)
     if "$python" -I -X utf8 nx2/prompt_assets.py --romfs "$romfs" --out "$assets/prompts" > "$logs/prompts.log" 2>&1; then
+        printf '%s\n' "$prompts_mark" > "$assets/.prompts.done"
         note "button prompts made"
     else
-        rm -rf -- "$assets/prompts"
+        rm -rf -- "$assets/prompts" "$assets/.prompts.done"
         note "warning: the button prompts were not made (the log: $logs/prompts.log)"
     fi
     # (LOADICON2: the game's Triforce loading icon for the minimal start-up screen, RX_VK_MINIMAL_LOADSCREEN=1; none: that
     # screen black alone)
-    "$python" -I -X utf8 nx2/loading_icon.py --romfs "$romfs" --out "$assets/loading_icon.bin" > "$logs/loading_icon.log" 2>&1 ||
+    if "$python" -I -X utf8 nx2/loading_icon.py --romfs "$romfs" --out "$assets/loading_icon.bin" > "$logs/loading_icon.log" 2>&1; then
+        printf '%s\n' "$icon_mark" > "$assets/.loading_icon.done"
+    else
+        rm -f -- "$assets/.loading_icon.done"
         note "warning: the loading icon was not made (the log: $logs/loading_icon.log)"
+    fi
     rm -rf -- "$romfs"
-    printf '%s\n' "$mark" > "$assets/.done"
+    printf '%s\n' "$assets_mark" > "$assets/.done"
 fi
-if [[ ! -f $assets/loading_icon.bin ]]; then   # (LOADICON2: assets made before it: its two files alone, a few seconds)
-    rm -rf -- "$root/work/icon-extract"
+if [[ ! -f $assets/prompts/External.bfotf || $(cat "$assets/.prompts.done" 2> /dev/null) != "$prompts_mark" ]]; then   # (UPGRADE1: prompts missing or scripts changed: extract only its files)
+    rm -rf -- "$root/work/prompts-extract" "$assets/prompts" "$assets/.prompts.done"
+    mkdir -p "$assets"
+    if "$python" -I -u -X utf8 nx2/nup.py "$game" --only romfs --extract "$root/work/prompts-extract" \
+        --romfs-parts "Pack/ZsDic.pack.zs,System/Resource/,UI/Layout2Archive/Common.Product.100.Nin_Ounce_NVN2.bntx.zs,UI/Layout2Archive/Common.Product.100.Nin_Ounce_NVN2.blarc.zs,Font2/Scalable/External.Nin_Ounce_NVN2.bfotf.zs,Font2/Scalable/ClarimoUDPE-DemiBold.Nin_Ounce_NVN2.bfotf.zs" > "$logs/prompts.log" 2>&1; then
+        found=$(find "$root/work/prompts-extract" -maxdepth 3 -type d -name romfs | head -1)
+        if [[ -n $found ]] && "$python" -I -X utf8 nx2/prompt_assets.py --romfs "$found" --out "$assets/prompts" >> "$logs/prompts.log" 2>&1; then
+            printf '%s\n' "$prompts_mark" > "$assets/.prompts.done"
+            note "button prompts made"
+        else
+            rm -rf -- "$assets/prompts"
+            note "warning: the button prompts were not made (the log: $logs/prompts.log)"
+        fi
+    else
+        note "warning: the button prompts were not made (the log: $logs/prompts.log)"
+    fi
+    rm -rf -- "$root/work/prompts-extract"
+fi
+if [[ ! -f $assets/loading_icon.bin || $(cat "$assets/.loading_icon.done" 2> /dev/null) != "$icon_mark" ]]; then   # (LOADICON2/UPGRADE1: its two files alone, a few seconds)
+    rm -rf -- "$root/work/icon-extract" "$assets/.loading_icon.done"
+    mkdir -p "$assets"
     if "$python" -I -u -X utf8 nx2/nup.py "$game" --only romfs --extract "$root/work/icon-extract" \
         --romfs-parts "Pack/ZsDic.pack.zs,UI/Layout2Archive/Common.Product.100.Nin_Ounce_NVN2.bntx.zs" > "$logs/loading_icon.log" 2>&1; then
         found=$(find "$root/work/icon-extract" -maxdepth 3 -type d -name romfs | head -1)
-        [[ -n $found ]] && "$python" -I -X utf8 nx2/loading_icon.py --romfs "$found" --out "$assets/loading_icon.bin" >> "$logs/loading_icon.log" 2>&1
+        if [[ -n $found ]] && "$python" -I -X utf8 nx2/loading_icon.py --romfs "$found" --out "$assets/loading_icon.bin" >> "$logs/loading_icon.log" 2>&1; then
+            printf '%s\n' "$icon_mark" > "$assets/.loading_icon.done"
+        fi
     fi
     [[ -f $assets/loading_icon.bin ]] && note "loading icon made" || note "warning: the loading icon was not made (the log: $logs/loading_icon.log)"
     rm -rf -- "$root/work/icon-extract"
