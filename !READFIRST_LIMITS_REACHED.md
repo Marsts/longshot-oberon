@@ -1,23 +1,23 @@
 ## LIMITS REACHED
 
 This port runs close to several of the base PS5's limits. They are listed here so it's clear why some settings are what
-they are, and where future work has the least room. Updated for 3.0.0.
+they are, and where future work has the least room. Updated for 3.3.0 (measurements are from the release named beside them).
 
 | Limit | Where it is now | What it means |
 |---|---|---|
-| **Executable's zero-filled data (.bss)** | **~171.5 MB of a 176 MB ceiling** | See below. The tightest limit of all |
-| **Memory for the title** | 12,016 MiB, shared by the game, the driver and every texture | 768 MB is kept free for the game (the texture reserve); under 384 MB the renderer goes into emergency mode. 0 emergencies in the 3.0.0 test runs |
-| **One replay thread** | ~8.4 µs a draw; a heavy frame is ~19 ms of replay plus ~11 ms of game work | The frame rate's limit at 2,500+ draws, not the GPU. Why a native 60 doesn't hold in busy places |
+| **Executable's zero-filled data (.bss)** | **~172 MB of a 176 MB ceiling** (3.3.0 build) | See below. The tightest limit of all |
+| **Memory for the title** | 12,016 MiB, shared by the game, the driver and every texture | 768 MB is kept free for the game (the texture reserve); under 384 MB the renderer goes into emergency mode. 0 emergencies in the 3.0.0 test runs; with 1536-texel textures (3.3.0) the lowest free memory on a logged route was ~630 MB, still no emergency |
+| **One replay thread** | ~8.4 µs a draw (3.0.0 runs); a heavy frame is ~19 ms of replay plus ~11 ms of game work | The frame rate's limit at 2,500+ draws, not the GPU. Why a native 60 doesn't hold in busy places |
 | **CPU time** | 13 logical CPUs (6.5 cores) of Zen 2, 4 MB of L3 per 4-core cluster | Large tables and record walks miss the cache far more than on a desktop CPU |
-| **GPU time** | ~17.5 ms a game frame (median, 19.8 at the 90th percentile) with FSR 3.1 upscaling and frame generation, of the 33 ms a frame has at 30 | Room at 30, which is what frame generation uses. Not enough for a second render of every frame (see below) |
+| **GPU time** | ~17.5 ms a game frame (median, 19.8 at the 90th percentile; 3.0.0 runs) with FSR 3.1 upscaling and frame generation, of the 33 ms a frame has at 30. Since 3.1.0 frame generation runs on the async compute queue, taking ~3–4.5 ms a frame off the graphics queue | Room at 30, which is what frame generation uses. Not enough for a second render of every frame (see below) |
 | **No mesh shaders** | Task/mesh programs run as compute | A different path, same geometry; costs CPU and GPU time a native path wouldn't |
-| **Texture size** | 1024 texels at most, held in code | 2048 crashed the whole console |
+| **Texture size** | 1536 texels at most (1024 before 3.2.0), built in since 3.3.0; anything over 1536 is held back in code | 2048 crashed the whole console |
 | **Resolution** | Shipped: docked 1080p, the 3D at 0.9 (1746×982) upscaled by FSR 3.1 | Native docked 1080p costs 130–450 MB more; native 1440p another ~500 MB. Both ran short in the market |
 | **Shadows** | The console's own shadow resolution, the static shadow map at 75% | Higher costs memory the title doesn't have |
 
 ### Frame generation's limits
 
-3.0.0 shows 60 by making the frame between each two of the game's 30 with AMD FSR 3.1's frame interpolation, on the 3D
+Since 3.0.0 the title shows 60 by making the frame between each two of the game's 30 with AMD FSR 3.1's frame interpolation, on the 3D
 without its HUD. It's very good on the world and on characters (they have motion of their own: the skinned and the held
 and moving props are tracked), but any made frame is a guess, so it can't be perfect:
 
@@ -41,12 +41,12 @@ already running (kstuff, ftpsrv, ShadowMountPlus, elfldr, klogsrv). With those l
 
 - **Over it, the title doesn't start:** the system answers "Not enough flexible memory to load executable"
   (EXECFAIL 12). On the firmware used for this port, that failure **crashed SceSysCore: the whole console**, not just the title.
-- **Where it stands:** the current build's `.bss` is about **171.5 MB**. The link refuses anything over **176 MB**
+- **Where it stands:** the current build's `.bss` is about **172 MB** (3.3.0). The link refuses anything over **176 MB**
   (`PS5_BSS_LIMIT_MB`), which leaves room for the payloads and is checked at every build, so a too-big title is never
   made.
 - **How it got there:** after one build crossed the line, the host's large tables were moved from static storage to
-  the heap, which brought `.bss` back under the limit. That leaves about 4.5 MB of margin. 3.0.0's additions are all on
-  the heap or a few hundred bytes.
+  the heap, which brought `.bss` back under the limit. That leaves about 4 MB of margin. Later additions are all on the heap
+  or a few hundred bytes.
 - **What it means for changes:** a new static array, a bigger fixed table or another large `static` buffer can push
   the title over. Anything bigger than a few hundred KB belongs on the heap (allocated at start or on first use), not in
   `.bss`. If the link stops with `.bss ... is over PS5_BSS_LIMIT_MB`, that is the reason. Raising the limit is not the

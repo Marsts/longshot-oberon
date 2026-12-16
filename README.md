@@ -640,7 +640,7 @@ Each change was TESTED AND FIXED on its own, with a backup and an off switch, an
 |---|---|---|---|
 | GPU hang on the first 3D frame | Black screen, console GPU reset | Native mesh shaders on a GPU without them (see above) | Mesh programs as compute (`RX_VK_FORCE_MESH_FALLBACK`) |
 | Out of memory at the first area change | Opening the door to Kokiri Forest: free memory hit 5 MB, GPU protection fault, the system UI restarted | 7–8 GB of game memory plus the driver's buffers plus textures over 12 GB | Memory guard, zero reclaim, texture reserve, compaction with 16 MB image blocks |
-| Whole-console crash | The console restarted | `RX_VK_TEX_MAX_DIM=2048` | 1024-texel cap held in code |
+| Whole-console crash | The console restarted | `RX_VK_TEX_MAX_DIM=2048` | Texture size capped in code: 1024, then 1536 since 3.2.0 (built in since 3.3.0); never over 1536 |
 | Console into safe mode | Needed a system reinstall | Every image of 2 MiB and up given dedicated memory | ~1 MiB rule, only while memory is short |
 | Black props, black boxes, missing grass | All over the world | Every pointer the shaders loaded from a game pool read 0: the translator's page table covered 64 GB and 508 GB, the PS5 heap is at 16 GB | Page table window at the heap's address (found by translating the programs offline and reading their SPIR-V) |
 | Voices missing | Narration and voice lines silent | Romfs paths with `//` | Longshot #1346 |
@@ -654,7 +654,7 @@ Each change was TESTED AND FIXED on its own, with a backup and an off switch, an
 | A wall lighting up as you approach | One building lit far too bright | The lit shaders' local-light list held up to ~24,000 lights a cell | First held by `RX_VK_LIGHT_CAP`, which made water flash in long sessions; no longer seen with the later fixes, the cap off (`0`) |
 | Camera-turn hitches | 30–100 ms frames when turning | Hundreds of textures uploaded in one frame | Layer-batched uploads, ASTC read in place (2.6 GB not copied a session), the upload budget, the ASTC decoder with LDS scratch |
 | Unpause hitch | A stall after the inventory | Textures evicted as "unused" during the pause | Pause frames don't age textures |
-| Docked 1080p in the market | Two memory emergencies | 130–450 MB more for the renderer at 1080p | Ships in the handheld profile at 1080p output; 1440p tested too (another ~500 MB) |
+| Docked 1080p in the market | Two memory emergencies | 130–450 MB more for the renderer at native 1080p | Since 3.0 the shipped setup is docked 1080p with the 3D at 0.9 (1746×982) upscaled by FSR 3.1, for much less memory; native 1440p costs another ~500 MB |
 | Slow frames from the present | ~3 ms waiting on the present's copy | A submission of its own | The present's copy merged into the frame's last submission |
 | Crash entering Castle Town | A crash on the area's entry, in the game's actor jobs | An empty entry in an actor job list, followed | Empty entries skipped (2.0, the crash guards) |
 | Water and glass flashing in long sessions | A light flash on reflective surfaces, also lit by Navi | The exposure meter's readback read a frame late | The meter always waits (2.0) |
