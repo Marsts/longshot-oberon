@@ -253,6 +253,10 @@ int dump_seq() {
     return seq;
 }
 
+const char* dump_folder() {
+    return dir.c_str();
+}
+
 void dump_present(int64_t presents) {
     static bool parsed;
     if (!parsed) {
@@ -317,7 +321,12 @@ bool step_wanted(int step, const char* what) {
 extern "C" uint64_t hos_ps5_direct_room(void);
 static uint64_t dump_held = 0;
 static bool dump_room(uint64_t need, int seq_no, const char* what) {
-    const uint64_t cap = 160ull << 20, floor = 1536ull << 20;
+    // (FRAMECMP1) RX_VK_DUMP_MB=<MB>: more than the 160, for a few frames in a row; the 1.5 GB left free stays as it is
+    static const uint64_t cap = [] {
+        const char* e = getenv("RX_VK_DUMP_MB");
+        return (uint64_t)(e && atoi(e) > 0 ? std::min(atoi(e), 1024) : 160) << 20;
+    }();
+    const uint64_t floor = 1536ull << 20;
     const uint64_t room = hos_ps5_direct_room();
     if (dump_held + need <= cap && room > floor + need) { dump_held += need; return true; }
     logf("vk: dump %03d %s: left out (%llu KB; %llu MB held by this dump, %llu MB free)", seq_no, what,
@@ -468,8 +477,38 @@ void dump_buffer(VkCommandBuffer cmd, VkBuffer src, VkDeviceSize off, VkDeviceSi
     buf_items.push_back(std::move(it));
 }
 
+// (GPUTRUTH1, 2026-12-17: the Ice Cavern's icicles) what a draw's buffers hold on the GPU right before it
+namespace {
+struct RangeItem {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VmaAllocation alloc = nullptr;
+    void* map = nullptr;
+    DumpRange head;
+};
+std::vector<RangeItem> range_items;
+} // namespace
+
+bool dump_range(VkCommandBuffer cmd, VkBuffer src, DumpRange head) {
+    head.bytes &= ~3u;
+    if (!dump_armed || !src || !head.bytes) return false;
+#ifdef __PROSPERO__
+    if (!dump_room(head.bytes, seq, "a draw's buffer")) return false;
+#endif
+    RangeItem it;
+    it.head = head;
+    it.head.step = (uint32_t)seq;
+    if (!create_buffer(head.bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, it.buffer, it.alloc, &it.map) || !it.map) {
+        if (it.buffer) destroy_buffer(it.buffer, it.alloc);
+        return false;
+    }
+    const VkBufferCopy c{head.off, 0, head.bytes};
+    vkCmdCopyBuffer(cmd, src, it.buffer, 1, &c);
+    range_items.push_back(std::move(it));
+    return true;
+}
+
 bool dump_pending() {
-    return !items.empty() || !buf_items.empty();
+    return !items.empty() || !buf_items.empty() || !range_items.empty();
 }
 
 void dump_write() {
@@ -484,6 +523,19 @@ void dump_write() {
 #ifdef __PROSPERO__
     dump_held = 0;
 #endif
+    if (!range_items.empty()) {   // (GPUTRUTH1)
+        FILE* f = fopen((dir + "/gpu.bin").c_str(), "ab");
+        uint64_t total = 0;
+        for (RangeItem& it : range_items) {
+            invalidate_mapped(it.alloc, it.head.bytes);
+            if (f) fwrite(&it.head, sizeof it.head, 1, f), fwrite(it.map, 1, it.head.bytes, f);
+            total += it.head.bytes;
+            destroy_buffer(it.buffer, it.alloc);
+        }
+        logf("vk: gpu truth: %zu buffers, %.1f MB, to %s/gpu.bin%s", range_items.size(), total / 1048576.0, dir.c_str(), f ? "" : ": NOT opened");
+        if (f) fclose(f);
+        range_items.clear();
+    }
     for (BufItem& it : buf_items) {
         invalidate_mapped(it.alloc, it.n);
         const uint32_t* w = (const uint32_t*)it.map;

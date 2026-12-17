@@ -63,6 +63,15 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value);
 void draw_flush_recording(int slot);
 /// The recording's stream still holds [at, at + n) in the mapping at base (a reset starts used over)
 bool stream_holds(const uint8_t* base, uint64_t at, uint64_t n);
+/// (2026-12-16, FBATCH1) The mesh fallback's direct draws waiting for their batch's end (vk_draw.cpp): whether any waits, whether
+/// another one may join (the replay's loop lets only state and such draws pass while some wait), and their compute, side by
+/// side, then their draws in order. allow: only the replay that draws in stream order lets draws wait
+void fallback_batch_allow(bool on);
+bool fallback_batch_pending();
+bool fallback_batch_room();
+void fallback_batch_flush(VkCommandBuffer cmd);
+/// (FBATCH2) The stream's op that ended a batch, for the log: which keep the draws from waiting for one another
+void fallback_batch_ended_by(uint32_t op);
 /// The open render pass ends (before transfers, clears, barriers and the recording's end)
 void end_pass(VkCommandBuffer cmd);
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d);
@@ -92,6 +101,7 @@ void pipe_fast_close();   // (longshot, RX_VK_PIPE_FAST: summary/check counts at
 int64_t draw_desc_reused();
 /// (Descriptor reuse) Of those, the reuses the global registrations' generation check would have rebuilt for
 int64_t draw_slotgen_saves();
+void variant_standin_report();   // (VSTAND1: the status tick's line)
 /// (2026-11-21, gone_ring.h) views and descriptor sets kept through destroys of other textures, so far
 void draw_ring_kept(int64_t* views, int64_t* sets);
 /// (2026-11-21, RX_VK_ARGS_WATCH: the sky flash) the watched programs' indirect arguments at their record, at the hand-over of
@@ -137,6 +147,8 @@ std::string state_list_snapshot(bool* present);
 /// The stream's uniform updates (UPDATE_UB, vk_replay.cpp) that overlap [addr, addr + n) and may not be in guest
 /// memory yet when the GPU reads it: a copy of the range with them applied, at the offset alloc(n, align) returns in
 /// the recording's stream (mapped at base), or UINT64_MAX when none overlaps
+/// (DREUSE1) Whether it is known at once that no update of the stream before this place lies over the range (false: ask ub_overlay)
+bool ub_no_update_over(uint64_t addr, uint64_t n);
 uint64_t ub_overlay(uint64_t addr, uint64_t n, uint8_t* base, uint64_t (*alloc)(uint64_t n, uint64_t align), uint64_t align);
 /// Guest memory as the stream's place sees it: as submitted, the stream's uniform updates before it over it
 bool ub_read(uint64_t addr, void* dst, uint64_t n);

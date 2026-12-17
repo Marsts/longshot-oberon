@@ -96,6 +96,9 @@ struct Inputs {
 /// Whether the internal images are allocated and ready (distinguishes a reset frame from an unallocated/failed backend).
 [[nodiscard]] bool ready();
 
+/// (2026-12-16, LSG1) Lets the internal images go (~87 MB at 1080p): another maker has taken over. Made again when asked again
+void release();
+
 /// Forgets the sequence, so the next frame is made with the reset flag set: a cut, a load, a resize.
 void reset();
 

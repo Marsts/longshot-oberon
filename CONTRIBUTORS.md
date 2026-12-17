@@ -3,7 +3,17 @@
 People who reported, suggested or contributed changes to Longshot Oberon, by release. The upstream projects this port
 builds on are credited in the README.
 
-## Unreleased
+## 4.0.0
+
+Lossless Scaling frame generation builds on the work of these projects (see [LOSSLESS.MD](LOSSLESS.MD)):
+
+| Project | Credit |
+| --- | --- |
+| [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk) (PancakeTAS) | Worked out which of Lossless Scaling's shaders reads and writes what, the knowledge the implementation is based on |
+| Eden emulator and [PS5SX2](https://github.com/Swordpdf/PS5SX2) | The ports through which that knowledge reached this project |
+| [Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/) (THS) | The frame generation itself, read from the player's own `Lossless.dll`; nothing of it is included |
+
+## 3.3.0-bugfix
 
 | Contributor | Contribution |
 | --- | --- |

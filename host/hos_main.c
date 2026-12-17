@@ -681,7 +681,7 @@ void hos_oot_cct_speed(Ctx *c, uint64_t controller, int per_second) {
     memcpy(&c->vreg[0][0], &speed, sizeof speed);
 }
 
-#if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
+#if defined(_WIN32) || defined(__linux__) || defined(__PROSPERO__)   /* (DBG1: the debug tools: host/posix has what they call) */
 /* OneShotAddOrRemovePouchContent (f_828d4a70) for one pouch content by actor name: delta > 0 adds, < 0 removes.
    Returns the event status (top bits of the result word), or -1 when the pouch is not ready. */
 static int oot_pouch_change(Ctx *c, const char *name, int delta) {
@@ -1593,14 +1593,14 @@ int hos_oot_player_seen(void) {
 }
 
 int hos_oot_flight_shortcut_ready(void) {
-#if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
+#if defined(_WIN32) || defined(__linux__) || defined(__PROSPERO__)   /* (DBG1: the debug tools: host/posix has what they call) */
     return hos_oot_player_seen();
 #else
     return 0;
 #endif
 }
 
-#if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
+#if defined(_WIN32) || defined(__linux__) || defined(__PROSPERO__)   /* (DBG1: the debug tools: host/posix has what they call) */
 static void oot_write_flight_rotation(Ctx *c, uint64_t matrix) {
     const float s = sinf(flight_transform_yaw), co = cosf(flight_transform_yaw);
     const float rotation[3][3] = {{co, 0, s}, {0, 1, 0}, {-s, 0, co}};
@@ -1615,7 +1615,7 @@ static void oot_write_flight_rotation(Ctx *c, uint64_t matrix) {
 #endif
 
 void hos_oot_flight_rotation(Ctx *c, uint64_t controller, uint64_t matrix) {
-#if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
+#if defined(_WIN32) || defined(__linux__) || defined(__PROSPERO__)   /* (DBG1: the debug tools: host/posix has what they call) */
     if (flight_transform_controller == controller) oot_write_flight_rotation(c, matrix);
 #else
     (void)c;
@@ -1625,7 +1625,7 @@ void hos_oot_flight_rotation(Ctx *c, uint64_t controller, uint64_t matrix) {
 }
 
 void hos_oot_flight_pose(Ctx *c, uint64_t actor, uint64_t matrix) {
-#if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
+#if defined(_WIN32) || defined(__linux__) || defined(__PROSPERO__)   /* (DBG1: the debug tools: host/posix has what they call) */
     if (flight_pose_actor == actor) {
         flight_pose_actor = 0;
         oot_write_flight_rotation(c, matrix);
@@ -1773,7 +1773,7 @@ int hos_oot_camera(double *yaw, double *pitch, int64_t *frame, int64_t *now) {
 
 void hos_oot_lift_player(Ctx *c, uint64_t actor) {
     oot_camera_note();   /* (LS2: on every platform, before the debug tools' part) */
-#if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
+#if defined(_WIN32) || defined(__linux__) || defined(__PROSPERO__)   /* (DBG1: the debug tools: host/posix has what they call) */
     flight_pose_actor = 0;
 #endif
     /* (on every platform: this is Link, so the player is running; hos_oot_player_seen) */
@@ -1783,7 +1783,7 @@ void hos_oot_lift_player(Ctx *c, uint64_t actor) {
     if (movement < HOS_HEAP_BASE + 0x1d50 || recomp_load64(c, movement + 24) != actor ||
         !hos_oot_is_player(c, movement - 0x1d50)) return;
     __atomic_store_n(&oot_player_seen_ns, hos_now_ns(), __ATOMIC_RELAXED);
-#if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
+#if defined(_WIN32) || defined(__linux__) || defined(__PROSPERO__)   /* (DBG1: the debug tools: host/posix has what they call) */
     if (!oot_event_playing(c)) hos_oot_opening(c, 3);   /* the opening has let Link go: later events keep their own skip */
 
     // Link can be updated by different guest workers on successive frames.
@@ -1796,7 +1796,7 @@ void hos_oot_lift_player(Ctx *c, uint64_t actor) {
 #endif
 }
 
-#if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
+#if defined(_WIN32) || defined(__linux__) || defined(__PROSPERO__)   /* (DBG1: the debug tools: host/posix has what they call) */
 static void oot_build_free_view(Ctx *c, uint64_t view, uint64_t out) {
     int rx_option(int id, int otherwise);
     static uint64_t active_view;
@@ -1857,7 +1857,7 @@ static void oot_build_free_view(Ctx *c, uint64_t view, uint64_t out) {
 #endif
 
 void hos_oot_free_view(Ctx *c, uint64_t view) {
-#if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
+#if defined(_WIN32) || defined(__linux__) || defined(__PROSPERO__)   /* (DBG1: the debug tools: host/posix has what they call) */
     int rx_option(int id, int otherwise);
     if (!view || recomp_load64(c, view) != 0x84c18a88ULL) return;
 
@@ -2469,7 +2469,9 @@ int main(int argc, char **argv) {
         if (hos_ps5_is_base()) {
             static const char *const base_profile[][2] = {
                 {"RX_VK_FORCE_MESH_FALLBACK", "1"},
-                {"HOS_PS5_CPU", "1"},
+                /* (STATS0, 2026-12-16: the 5 s memory and CPU lines walk the title's whole memory map; 81 of test.log's 130 frames over
+                   45 ms stood beside one, 151 presents apart. They were on wherever an env file had no line for them; =1 for a log) */
+                {"HOS_PS5_CPU", "0"},
                 {"RX_VK_VRAM_MB", "768"},
                 {"RX_VK_FB_MAX_DRAWS", "16"},   /* (the records an indirect fallback draw is taken to: RX_VK_FB_MULTI) */
                 /* (run C, the first to hold in Kokiri Forest: 600-780 MiB free where B had ~100. The renderer's copies of the
@@ -2530,6 +2532,8 @@ int main(int argc, char **argv) {
     hos_ps5_sample_start();   /* (HOS_PS5_SAMPLE=<start>,<seconds>) */
     void hos_ps5_cpu_meter(void);
     hos_ps5_cpu_meter();   /* (HOS_PS5_CPU=1) */
+    void hos_ps5_heap_big_start(void);
+    hos_ps5_heap_big_start();   /* (blocks of 16 KB to 1 MB in a heap of their own: HOS_PS5_BIG_HEAP=0 turns it off) */
     void hos_ps5_mem_guard_start(void);
     hos_ps5_mem_guard_start();   /* (the parachute, the emergency and the floor: HOS_PS5_MEM_GUARD=0 turns it off) */
     void hos_ps5_zero_reclaim_start(void);

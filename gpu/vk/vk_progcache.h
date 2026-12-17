@@ -106,6 +106,7 @@ VkShaderModule make_module(const std::vector<uint32_t>& spirv, uint64_t program 
 uint64_t answers_hash(const Program& p);
 bool answers_fit(const Program& p, const std::vector<Program::Answer>& answers);
 extern std::mutex shader_mu;
+void lazy_modules_to_file();   // (LAZYDISK1, once as play starts: the kept-ready programs' SPIR-V by its place in the file, not in memory)
 extern std::unordered_map<uint64_t, std::vector<std::unique_ptr<Program>>> programs;   // by the stages' code keys
 
 } // namespace mkwvk

@@ -95,9 +95,33 @@ vec3 fade_clamp(ivec2 q, vec3 ml) {
         }
     return clamp(ml, lo, hi);
 }
+/// (HB9) The presented picture at q is the same in both frames while the scene under it is not
+bool icon(ivec2 q) {
+    const vec3 d = abs(texelFetch(shown, q, 0).rgb - texelFetch(shown_prev, q, 0).rgb);
+    const vec3 s = abs(texelFetch(scene_cur, q, 0).rgb - texelFetch(scene_prev, q, 0).rgb);
+    return max(d.r, max(d.g, d.b)) <= 3.0 / 255.0 && max(s.r, max(s.g, s.b)) > 8.0 / 255.0;
+}
 void main() {
     const ivec2 x = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(x, pc.size))) return;
+    // (2026-12-14, FL5) Pure-black-to-pure-black guard (3x3 in both real frames): when a pixel and its immediate
+    // neighbors are pure black in BOTH shown and shown_prev (end of an area fade-to-black, loading screen, Game Over
+    // vignette), never let FX1, FL1, HB1, or an imperfect HUD layer leak bright 3D scene fragments onto solid black.
+    // Checking 3x3 preserves tiny moving sparks/Navi crossing dark backgrounds and never triggers during active fades.
+    const vec3 sr0 = texelFetch(shown, x, 0).rgb;
+    if (max(sr0.r, max(sr0.g, sr0.b)) <= 2.0 / 255.0) {
+        float nb = 0.0;
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++) {
+                const ivec2 q = clamp(x + ivec2(dx, dy), ivec2(0), pc.size - 1);
+                const vec3 a = texelFetch(shown, q, 0).rgb, b = texelFetch(shown_prev, q, 0).rgb;
+                nb = max(nb, max(max(a.r, max(a.g, a.b)), max(b.r, max(b.g, b.b))));
+            }
+        if (nb <= 2.0 / 255.0) {
+            imageStore(made, x, vec4(sr0, 1.0));
+            return;
+        }
+    }
     // (2026-12-03, FX1, RX_VK_FG_FX=1) a pixel an additive effect lit in this frame or the one before (the HUD-less pictures'
     // alpha 0: fx_mask.comp via fg_hudless.comp) is the new frame's own scene, as the HUD is the new frame's: a dead Poe's soul,
     // Navi's glow, a flame shown whole at 30 instead of FSR 3.1's two half copies. Off: every alpha is 1 and nothing changes
@@ -131,9 +155,25 @@ void main() {
         const bool fade = okc && sc_ >= 0.75 && moving && (Tc < 0.97 || Wc > 0.02 || (okp && (Tp0 < 0.97 || Wp0 > 0.02)));
         if (fade) {
             const float Tp = okp ? Tp0 : Tc, Wp = okp ? Wp0 : Wc;
-            const vec3 sl = linear(texelFetch(shown, x, 0).rgb), cl = linear(texelFetch(scene_cur, x, 0).rgb);
+            // (2026-12-14, FL4) A pixel shown pure black in both real frames stays black: linear tolerance 0.02 is
+            // sRGB ~38/255, which otherwise let the full daylight scene flash through Game Over's black vignette
+            // when pressing Try Again nudged the global fit.
+            const vec3 sr = texelFetch(shown, x, 0).rgb;
+            const vec3 spr = texelFetch(shown_prev, x, 0).rgb;
+            if (max(sr.r, max(sr.g, sr.b)) <= 2.0 / 255.0 && max(spr.r, max(spr.g, spr.b)) <= 2.0 / 255.0) {
+                imageStore(made, x, vec4(sr, 1.0));
+                return;
+            }
+            const vec3 cl = linear(texelFetch(scene_cur, x, 0).rgb);
+            const vec3 clp = linear(texelFetch(scene_prev, x, 0).rgb);
             const vec3 pred = Tc * cl + Wc;
-            if (all(lessThanEqual(abs(sl - pred), vec3(0.02) + 0.06 * pred))) {
+            const vec3 pred_p = Tp * clp + Wp;
+            // (2026-12-14, FL4b/FL4c) Test BOTH cur and prev fit accuracy in perceptual sRGB (<= ~7.5/255) rather
+            // than linear 0.02 (~38/255). Checking both frames prevents a sudden Tc/Tp jump (e.g. pressing Try Again
+            // on Game Over) from mixing a huge mismatched Tp into dark spotlight pixels. Real even fades match both
+            // frames to ~1/255 in sRGB and still pass 100%.
+            if (all(lessThanEqual(abs(sr - srgb(pred)), vec3(0.03))) &&
+                all(lessThanEqual(abs(spr - srgb(pred_p)), vec3(0.03)))) {
                 const vec3 raw_ml = linear(imageLoad(made, x).rgb);
                 const vec3 ml = no_clamp ? raw_ml : fade_clamp(x, raw_ml);   // (FL2 / FS7)
                 imageStore(made, x, vec4(srgb(clamp(mix(Tp, Tc, pc.t) * ml + mix(Wp, Wc, pc.t), 0.0, 1.0)), 1.0));
@@ -145,7 +185,10 @@ void main() {
     // or none where a moving piece was and has gone on from; else the pixel's own
     ivec2 g = x;
     const int moving = int(min(imageLoad(tab, ivec2(0, 3)).r, 16u));
-    if (moving > 0) {
+    // (2026-12-16, HB9, bit 4 of pc.fl: value +/-16) an icon's own pixel, over a scene that moved under it: it stands there in the made
+    // frame too, over any piece that passes beneath (in a cell of no piece only: a bubble's own letters can meet each other so)
+    const bool apart = (abs(pc.fl) & 16) != 0;
+    if (moving > 0 && !(apart && imageLoad(cells, x / 8).r == 0u && icon(x))) {
         bool hit = false;
         for (int i = 0; i < moving && !hit; i++) {
             const uint s = imageLoad(tab, ivec2(1 + 2 * i, 3)).r, e = imageLoad(tab, ivec2(2 + 2 * i, 3)).r;

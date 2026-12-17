@@ -38,6 +38,7 @@ extern "C" uint64_t hos_ps5_direct_room(void);  // (FVG1: host/ps5/win32_ps5.c, 
 #include "vk_reflex.h"   // (NVIDIA Reflex: which game frame a set shows, reflex_frame / reflex_present_frame)
 #include "vk_fsr3_inputs.h"   // (AMD FSR 3.1 frame interpolation's depth and motion)
 #include "vk_fsr3fi.h"
+#include "vk_lossless.h"   // (LSG1: the other maker of the 2x frame)
 #include "vk_menu.h"
 #include "vk_present_rect.h"
 #include "crt_policy.h"
@@ -223,6 +224,21 @@ bool fv_room(uint64_t more) {
     return true;
 #endif
 }
+/// (2026-12-16) Lossless Scaling and FSR 3.1 take turns in the same memory: FSR's ~87 MB were let go while the other made the frames, its
+/// own ~64 MB are when it stops. Chosen again, FSR asked for 128 MB over the reserve and the band, 1,152 MB free; at 1,032 (test8) it
+/// waited for that for the rest of the session, and the renderer's own maker made the frames. What it had before it may have
+/// again while the reserve itself stays whole
+bool fsr_let_go = false;
+bool fg_room_over_reserve(uint64_t bytes) {
+#ifdef __PROSPERO__
+    return hos_ps5_direct_room() >= ps5_tex_reserve() + bytes;
+#else
+    (void)bytes;
+    return true;
+#endif
+}
+bool lsg4_on();
+bool fsr_room_again() { return fsr_let_go && lsg4_on() && fg_room_over_reserve(96ull << 20); }
 float fv_mv_scale = 1.0f;
 // (2026-12-01, SF1) fg_scatter.comp before fg_synth3.comp: the scene's motion carried to the made frame's time with the nearest
 // surface kept, and the frame before's depth as the new frame shows it (zt, vt, za: half the output's size, 6 MB at 1080p, made
@@ -1248,6 +1264,78 @@ void fgdump_record(VkCommandBuffer cmd, int prev, int cur, const OutSet& set, fl
     fgd.pending = true;
 }
 
+// (2026-12-14, FD_FSR3) On-demand dump of fg_hud_composite's exact inputs and output on the AMD FSR 3.1 FI path:
+// RX_VK_FG_DUMP=1 + RX_VK_FG_DUMP_PAD=1 (press L1+R1+R3 to dump the next RX_VK_FG_DUMP_BURST [default 24] made frames,
+// or without _PAD every RX_VK_FG_DUMP_EVERY frames). Writes prev, cur, made, scene_prev, scene_cur, hud_layer, hb_cells,
+// hb_tab, and fpar to /data/hookshot/fgdump/NNN.bin + .json. Zero cost when RX_VK_FG_DUMP is unset/0.
+void fgdump_fsr3_record(VkCommandBuffer cmd, int prev, int cur, const OutSet& set, uint32_t uw, uint32_t uh, bool fl) {
+    static const bool want = getenv("RX_VK_FG_DUMP") && atoi(getenv("RX_VK_FG_DUMP")) != 0;
+    if (!want || fgd.failed || fgd.pending) return;
+    static bool init = false;
+    if (!init) {
+        init = true;
+        if (getenv("RX_VK_FG_DUMP_EVERY")) fgd.every = std::clamp(atoi(getenv("RX_VK_FG_DUMP_EVERY")), 1, 10000);
+        if (getenv("RX_VK_FG_DUMP_MAX")) fgd.max = std::clamp(atoi(getenv("RX_VK_FG_DUMP_MAX")), 1, 1000);
+#ifdef __PROSPERO__
+        mkdir("/data/hookshot", 0777);
+#endif
+        mkdir(fgdump_dir(), 0777);
+        logf("vk: frame generation dumps (FSR3): to %s, %d at most (FD_FSR3)", fgdump_dir(), fgd.max);
+    }
+    if (fgd.count >= fgd.max) return;
+    ++fgd.frames;
+    static const bool pad = getenv("RX_VK_FG_DUMP_PAD") && atoi(getenv("RX_VK_FG_DUMP_PAD")) != 0;
+    if (pad) {
+        static int seen = -1;
+        static uint64_t until = 0;
+        static const int burst = getenv("RX_VK_FG_DUMP_BURST") ? std::clamp(atoi(getenv("RX_VK_FG_DUMP_BURST")), 1, 120) : 24;
+        const int n = __atomic_load_n(&hos_dump_pad_presses, __ATOMIC_RELAXED);
+        if (seen < 0) seen = n;
+        if (n != seen) {
+            seen = n, until = fgd.frames + (uint64_t)burst;
+            logf("vk: frame generation dumps (FSR3): L1 + R1 + R3: next %d made frames (FD_FSR3)", burst);
+        }
+        if (fgd.frames >= until) return;
+    } else if (fgd.frames % (uint64_t)fgd.every != 0) {
+        return;
+    }
+    if (fgd.busy.load(std::memory_order_acquire)) { fgd.skipped++; return; }
+    fgd.last = fgd.frames;
+    const uint64_t frame = (uint64_t)uw * uh * 4;
+    const uint64_t need = 6 * (frame + 256) +
+                          (hud.hb_tab.image ? (uint64_t)hud.hb_w * hud.hb_h / 16 + 8192 * 4 * 4 + 1024 : 0) + 4096;
+    if (!fgd.buf || fgd.size < need) {
+        if (fgd.buf) vmaDestroyBuffer(vma, fgd.buf, fgd.alloc), fgd.buf = VK_NULL_HANDLE;
+        if (!create_buffer_cached(need, VK_BUFFER_USAGE_TRANSFER_DST_BIT, fgd.buf, fgd.alloc, &fgd.map, true)) {
+            fgd.failed = true;
+            logf("vk: frame generation dumps (FSR3): no %llu-byte buffer: off", (unsigned long long)need);
+            return;
+        }
+        fgd.size = need;
+    }
+    full_barrier(cmd);
+    fgd.n = 0;
+    uint64_t off = 0;
+    fgdump_part(cmd, "prev", fg.frames[prev], uw, uh, 4, "rgba8", off);
+    fgdump_part(cmd, "cur", fg.frames[cur], uw, uh, 4, "rgba8", off);
+    fgdump_part(cmd, "made", set.frame[0], uw, uh, 4, "rgba8", off);
+    if (fgsrc.hudless) {
+        fgdump_part(cmd, "scene_prev", hud.scenes[prev], uw, uh, 4, "rgba8", off);
+        fgdump_part(cmd, "scene_cur", hud.scenes[cur], uw, uh, 4, "rgba8", off);
+        if (!hud.layer_hdr) fgdump_part(cmd, "hud_layer", hud.layer, uw, uh, 4, "rgba8", off);
+        if (hud.hb_tab.image && hud.hb_b.image) {
+            fgdump_part(cmd, "hb_cells", hud.hb_b, (hud.hb_w + 7) / 8, (hud.hb_h + 7) / 8, 4, "r32ui", off);
+            fgdump_part(cmd, "hb_tab", hud.hb_tab, 2048, 4, 4, "r32ui", off);
+        }
+    }
+    if (fl && fadefit.par.image) fgdump_part(cmd, "fpar", fadefit.par, 16, 1, 4, "r32ui", off);
+    full_barrier(cmd);
+    snprintf(fgd.meta, sizeof fgd.meta,
+             "\"w\":%u,\"h\":%u,\"t\":0.5000,\"fsr3\":1,\"hudless\":%d,\"fl\":%d,\"seq\":%llu",
+             uw, uh, fgsrc.hudless ? 1 : 0, fl ? 1 : 0, (unsigned long long)fgd.frames);
+    fgd.pending = true;
+}
+
 /// The next game frame: the last dump's copies are done once the GPU is idle; written out
 // (FD3) Where the dumps go: RX_VK_FG_DUMP_DIR, else on the console the internal storage's /data/hookshot/fgdump. /app0 (the
 // title's folder) is where the game reads its .nup from, and slow to write: lsfg4.log's writes there took 6-20 s once an area
@@ -1379,6 +1467,10 @@ void hb_log_copy(VkCommandBuffer cmd, uint32_t gw) {
 /// (2026-11-28, HB1) The HUD's pieces and the moving ones' moves for this set (fg_hud_track.comp), once a set: before the
 /// first made frame's HUD. RX_VK_FG_HUDTRACK=0: the steps but the clearing left out (no piece moves: HC1's composite as
 /// before). False: its images were not made (the made frames then go without the HUD laid over: the frames as presented)
+bool lsg4_on() {   // (2026-12-16: the one switch of LSG4, HB9, REACTIVE7 and FSR 3.1's room when it is chosen again: RX_VK_FG_LSG4=0)
+    static const bool on = !getenv("RX_VK_FG_LSG4") || atoi(getenv("RX_VK_FG_LSG4")) != 0;
+    return on;
+}
 bool hb_run(VkCommandBuffer cmd, int prev, int cur, uint32_t w, uint32_t h, bool force_off = false) {
     static const bool on = !getenv("RX_VK_FG_HUDTRACK") || atoi(getenv("RX_VK_FG_HUDTRACK")) != 0;
     const bool run_track = on && !force_off;
@@ -1493,21 +1585,22 @@ bool hb_run(VkCommandBuffer cmd, int prev, int cur, uint32_t w, uint32_t h, bool
         vkCmdDispatch(cmd, (dw + 7) / 8, (dh + 7) / 8, 1);
         bar(indirect_dst);
     };
+    const int32_t apart = lsg4_on() ? 2 : 0;   // (HB9: a bubble that touches the HUD's icons is a piece of its own)
     const auto step_ind = [&](int mode, VkDeviceSize ind_off) {
-        const int32_t pc[4] = {(int32_t)w, (int32_t)h, mode, 0};
+        const int32_t pc[4] = {(int32_t)w, (int32_t)h, mode, apart};
         vkCmdPushConstants(cmd, hud.track_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
         vkCmdDispatchIndirect(cmd, hud.hb_ind, ind_off);
         bar(false);
     };
     step(0, 0, std::max(ew, 8192u), 64);   // (CLEAR; HB8: the table 8192 wide)
-    step(1, 0, gw, gh);
+    step(1, apart, gw, gh);
     for (int i = 0; i < 10; i++) step(2, i & 1, gw, gh);   // (PROP: 10 rounds = 1024 hops, ends in lab_a)
     step(3, 0, gw, gh);
     step(4, 0, gw, gh);
     // (2026-12-03, HB7: fg_hud_track.comp edge_still: a piece whose bright part (letters, button plate) stands still is never moved; 107.log's
     // "Fire R2" prompt jumped on made frames. RX_VK_FG_HUDTRACK_EDGE=0: not counted, as before)
     static const bool edge_rule = !getenv("RX_VK_FG_HUDTRACK_EDGE") || atoi(getenv("RX_VK_FG_HUDTRACK_EDGE")) != 0;
-    step(9, edge_rule ? 1 : 0, 64, 128);   // (ZERO: 8192 listed cells at most (HB8); HB7's counts with flip 1)
+    step(9, (edge_rule ? 1 : 0) | apart, 64, 128);   // (ZERO: 8192 listed cells at most (HB8); HB7's counts with flip 1)
     step(10, 0, 8, 8, true);         // (COMPACT: 1 WG, writes indirect args for MATCH/BEST/FINE/PICK)
     step_ind(5, 0);                  // (MATCH: 0 WGs when idle, ~20-40x fewer when bubbles move)
     step_ind(6, 12);                 // (BEST)
@@ -2215,7 +2308,7 @@ void display_main() {
 // (longshot) The last sets' makers (framegen_maker): each framegen_record notes its set's on the replay thread; the menu's
 // thread reads the counts. A ring of kMakerSets, the counts of each maker in it
 constexpr int kMakerSets = 64;
-std::atomic<int> maker_count[4] = {kMakerSets, 0, 0, 0};
+std::atomic<int> maker_count[5] = {kMakerSets, 0, 0, 0, 0};
 uint8_t maker_ring[kMakerSets] = {};
 int maker_pos = 0;
 std::atomic<int64_t> maker_at{0};
@@ -2237,7 +2330,9 @@ FgMaker framegen_maker() {
     const int b = maker_count[(int)FgMaker::BuiltIn].load(std::memory_order_relaxed);
     const int d = maker_count[(int)FgMaker::Dlss].load(std::memory_order_relaxed);
     const int f = maker_count[(int)FgMaker::Fsr3].load(std::memory_order_relaxed);
-    if (!b && !d && !f) return FgMaker::None;
+    const int l = maker_count[(int)FgMaker::Lossless].load(std::memory_order_relaxed);
+    if (!b && !d && !f && !l) return FgMaker::None;
+    if (l > b && l > d && l > f) return FgMaker::Lossless;   // (LSG1)
     return d >= b && d >= f ? FgMaker::Dlss : f >= b ? FgMaker::Fsr3 : FgMaker::BuiltIn;
 }
 
@@ -2477,8 +2572,16 @@ VkImage framegen_made_image(uint32_t* w, uint32_t* h) {
 /// frame with HB2/HC1/FL1 HUD+fade compositing, or a clean repeat on a camera cut / menu / reset frame), 0 when it did not
 /// (no 3D inputs this present or deferred for memory room), which leaves the set to the interpolation below.
 /// (2026-12-02, FSR3_HUD1 + FSR3_MEM1 + FSR3_CUT1)
+bool frame_by_lossless = false;   // (LSG1: the last fsr3fi_frame's was made by Lossless Scaling's shaders)
 int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene, uint32_t uw, uint32_t uh, uint64_t sequence,
                  bool native_pq) {
+    // (2026-12-16, LSG1) Lossless Scaling's shaders make the frame instead of FSR 3.1's passes when the menu asks for them and the
+    // player's Lossless.dll is there; everything else here (menus, cuts, the HUD-less pictures, fades, HUD) is the same for both
+    const bool was_lossless = frame_by_lossless;
+    frame_by_lossless = false;
+    static uint64_t made_lossless = 0;
+    const bool lossless_on = lossless::selected() && !native_pq;
+    if (!lossless_on) lossless::idle();
     // (every 600 presents asked: how many FSR made, how many HUD-less, how many clean cuts/resets/menus, and how many without inputs)
     static uint64_t asked = 0, made = 0, made_hudless = 0, clean_holds = 0, no_inputs = 0;
     // (2026-12-07, FG_HOLD_LOG) Exact per-reason hold/reset breakdown (RX_VK_FG_HOLD_LOG=1; off by default).
@@ -2505,8 +2608,10 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
     if (++asked % 600 == 0) {
         logf("vk: fsr3fi: %llu of the last 600 made frames by FSR 3.1 (%llu HUD-less+HB2/FL1), %llu clean cut/menu/reset holds, "
              "%llu without 3D inputs (FSR3_HUD1)",
-             (unsigned long long)made, (unsigned long long)made_hudless, (unsigned long long)clean_holds,
+             (unsigned long long)(made - made_lossless), (unsigned long long)made_hudless, (unsigned long long)clean_holds,
              (unsigned long long)no_inputs);
+        if (made_lossless) logf("vk: lossless: %llu of the last 600 made frames (LSG1)", (unsigned long long)made_lossless);
+        made_lossless = 0;
         if (hold_log) {
             const uint64_t scd_now = fsr3fi::scd_forced_repeats();
             const uint64_t scd_d = scd_now - hs.last_scd;
@@ -2561,6 +2666,8 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
         GprofSpan sp(cmd, "fg menu hold copy");
         vkCmdCopyImage(cmd, fg.frames[prev].image, VK_IMAGE_LAYOUT_GENERAL, set.frame[0].image, VK_IMAGE_LAYOUT_GENERAL, 1,
                        &full_copy);
+        // (2026-12-17: a menu's held frame is a copy, no method's work; the counter on screen named FSR 3.1 for it with Lossless chosen)
+        frame_by_lossless = was_lossless && lossless_on;
         clean_holds++;
         if (hold_log) {
             if (hos_oot_pause_pages()) hs.menu_pause++, note_hold("menu_pause", 1.0);
@@ -2609,7 +2716,7 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
     in.reset = f.reset || cut || hudless_changed;
     in.faded_near_actor = f.faded_near_actor;
     in.sequence = sequence;
-    in.allow_alloc = fv_room(128ull << 20);   // (FSR3_MEM1: require 128 MB above PS5 reserve + evict band before allocating ~87 MB)
+    in.allow_alloc = fv_room(128ull << 20) || fsr_room_again();   // (FSR3_MEM1: require 128 MB above PS5 reserve + evict band before allocating ~87 MB)
     // (2026-12-02, FSR3_PERF3) Zero-copy I/O: feed our already-live previous-frame view directly (eliminating fi_previous_source
     // 8.3 MB VRAM + 8.3 MB/frame copy + 2 barriers) and render directly into set.frame[0].view (eliminating made[0] 8.3 MB VRAM
     // + 8.3 MB/frame copy + 1 barrier). RX_VK_FSR3_ZERO_COPY=0 reverts.
@@ -2622,9 +2729,28 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
         in.out_view = set.frame[0].view;
     }
 
-    const bool generated = fsr3fi::generate(cmd, in);
+    lossless::Result by_lossless = lossless::Result::Unavailable;   // (LSG1: not loaded, no DLL, no room: FSR 3.1 makes it)
+    if (lossless_on) {
+        lossless::Inputs li;
+        li.before = prev_ok ? (use_hudless ? hud.scenes[prev].view : fg.frames[prev].view) : in.color;
+        li.now = in.color, li.made = set.frame[0].view;
+        li.width = uw, li.height = uh;
+        li.depth = f.depth, li.motion = f.motion, li.render_width = f.width, li.render_height = f.height;
+        li.reproject = f.has_reproject ? f.reproject : nullptr;   // (LSG2: the still world told from what moves by itself)
+        li.clip_jitter[0] = f.clip_jitter[0], li.clip_jitter[1] = f.clip_jitter[1];
+        li.hud_apart = use_hudless;   // (LSG5)
+        li.reset = in.reset, li.sequence = sequence;
+        li.allow_alloc = fv_room(64ull << 20) || (lsg4_on() && fg_room_over_reserve(72ull << 20));
+        by_lossless = lossless::generate(cmd, li);
+        frame_by_lossless = by_lossless != lossless::Result::Unavailable;
+        // (FSR 3.1's images are not kept beside its: let go once it has made frames for a second)
+        static int in_a_row = 0;
+        in_a_row = frame_by_lossless ? in_a_row + 1 : 0;
+        if (in_a_row == 30) fsr3fi::release(), fsr_let_go = true;
+    }
+    const bool generated = frame_by_lossless ? by_lossless == lossless::Result::Made : fsr3fi::generate(cmd, in);
     if (!generated) {
-        if (fsr3fi::ready()) {
+        if (frame_by_lossless || fsr3fi::ready()) {
             // (Reset / camera cut / first frame: FSR 3.1 already primed its luma + previous_source history; output a crisp repeat
             // instead of falling back to blurry synth_pass across a cut)
             vkCmdCopyImage(cmd, fg.frames[prev].image, VK_IMAGE_LAYOUT_GENERAL, set.frame[0].image, VK_IMAGE_LAYOUT_GENERAL, 1,
@@ -2653,7 +2779,7 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
         }
         return 0;
     }
-    if (!zero_copy) {
+    if (!zero_copy && !frame_by_lossless) {
         if (!fsr3fi::made_image()) return 0;
         vkCmdCopyImage(cmd, fsr3fi::made_image(), VK_IMAGE_LAYOUT_GENERAL, set.frame[0].image, VK_IMAGE_LAYOUT_GENERAL, 1,
                        &full_copy);
@@ -2715,6 +2841,7 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
             static const bool hud_blend = getenv("RX_VK_FG_HUD_BLEND") && atoi(getenv("RX_VK_FG_HUD_BLEND")) != 0;
             int32_t fl_mode = fsr3_fade_clamp ? (fl ? 1 : 0) : (fl ? 2 : -1);
             if (hud_blend) fl_mode = fl_mode >= 0 ? (fl_mode | 8) : -((-fl_mode) | 8);
+            if (lsg4_on()) fl_mode = fl_mode >= 0 ? (fl_mode | 16) : -((-fl_mode) | 16);   // (HB9)
             struct { int32_t w, h, pq; float t; int32_t fl; } pc{(int32_t)uw, (int32_t)uh, 0, 0.5f, fl_mode};
             const Pipe& over = hud.layer_hdr ? hud.over_pipe : hud.over_pipe_rgba8;
             GprofSpan sp(cmd, "fg HUD composite");
@@ -2724,13 +2851,15 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
                   {fg.frames[prev].view, fg.nearest}, {hud.scenes[prev].view, fg.nearest},
                   {fl ? fadefit.par.view : hud.hb_tab.view, VK_NULL_HANDLE}},
                  uw, uh, &pc, sizeof pc);
+            fgdump_fsr3_record(cmd, prev, cur, set, uw, uh, fl);   // (FD_FSR3: no-op unless RX_VK_FG_DUMP=1)
             composited = true;
         }
     }
     made++;
+    if (frame_by_lossless) made_lossless++;
     if (composited) made_hudless++;
     static bool told = false;
-    if (!told) {
+    if (!told && !frame_by_lossless) {
         told = true;
         logf("vk: fsr3fi: AMD FSR 3.1 makes the frame between each two of the game's (%ux%u, depth+motion %ux%u, %s; FSR3_HUD1%s)",
              uw, uh, f.width, f.height, composited ? "HUD-less + HC1/FL1 composite" : "as presented (set RX_VK_FG_HUD=1 for HUD-less)",
@@ -3191,7 +3320,7 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
                     in.reset = fi.reset;
                     in.faded_near_actor = fi.faded_near_actor;
                     in.sequence = ++fv_seq;
-                    in.allow_alloc = fv_room(128ull << 20);
+                    in.allow_alloc = fv_room(128ull << 20) || fsr_room_again();
                     in.prev_color = use_hudless ? hud.scenes[prev].view : fg.frames[prev].view;
                     in.out_view = fv.made.view;
                     ok_made = fsr3fi::generate(cmd, in);
@@ -3211,6 +3340,7 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
                             static const bool hud_blend = getenv("RX_VK_FG_HUD_BLEND") && atoi(getenv("RX_VK_FG_HUD_BLEND")) != 0;
                             int32_t fl_mode = fsr3_fade_clamp ? (fl ? 1 : 0) : (fl ? 2 : -1);
                             if (hud_blend) fl_mode = fl_mode >= 0 ? (fl_mode | 8) : -((-fl_mode) | 8);
+            if (lsg4_on()) fl_mode = fl_mode >= 0 ? (fl_mode | 16) : -((-fl_mode) | 16);   // (HB9)
                             struct { int32_t w, h, pq; float t; int32_t fl; } hpc{(int32_t)uw, (int32_t)uh, 0, 0.5f, fl_mode};
                             const Pipe& over = hud.layer_hdr ? hud.over_pipe : hud.over_pipe_rgba8;
                             pass(cmd, over,
@@ -3307,7 +3437,7 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
     // above) stay with the interpolation below, as does any present it does not take
     if (set->made == 0 && blend && m == 2 && fsr3fi::frames_wanted())
         set->made = fsr3fi_frame(cmd, *set, prev, cur, scene, uw, uh, sequence, native_pq);
-    if (maker == FgMaker::None && set->made) maker = FgMaker::Fsr3;
+    if (maker == FgMaker::None && set->made) maker = frame_by_lossless ? FgMaker::Lossless : FgMaker::Fsr3;
     if (set->made == 0 && blend && m > 1) {
         if (!built_luma) {
             pass(cmd, fg.luma, {{scene ? hud.scenes[cur].view : fg.frames[cur].view, fg.nearest}, {fg.lumas[cur].view, VK_NULL_HANDLE}},

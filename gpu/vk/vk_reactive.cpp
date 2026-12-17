@@ -205,6 +205,10 @@ void dispatch_mask_locked(VkCommandBuffer cmd, State& s, VkImageView now_view, V
     // console at 30 (2026-12-13): rain holds, no warping. RX_VK_REACTIVE_MAX still caps it at 0.9
     static const float detail = env_float("RX_VK_REACTIVE_DETAIL", 30.0f, 0.0f, 64.0f);
     if (!(flags & 4)) flags |= (int32_t)((uint32_t)(detail * 256.0f + 0.5f) << 16);
+    // (2026-12-16, REACTIVE7) the boost for streaks over a bare scene alone: over Lake Hylia's rippled water it gave the whole lake the
+    // highest mask, and no detail came together on it. RX_VK_FG_LSG4=0: as before
+    static const bool bare = !getenv("RX_VK_FG_LSG4") || atoi(getenv("RX_VK_FG_LSG4")) != 0;
+    if (bare) flags |= 8;
     struct {
         int32_t size[2];
         float scale, limit;
@@ -281,7 +285,34 @@ bool run_open_on(const Texture* color) {
     return s.open_fast.load(std::memory_order_acquire) && s.open_scene.load(std::memory_order_relaxed) == color;
 }
 
+namespace {
+std::atomic<const Texture*> refused_on{nullptr};   // (RRUN1: where and in which frame begin_run last said no)
+std::atomic<uint64_t> refused_in{~0ull};
+bool begin_run_now(VkCommandBuffer cmd, Texture* color, uint32_t level, uint32_t layer, uint32_t width, uint32_t height);
+} // namespace
+
+bool run_refused(const Texture* color) {
+    static const bool keep = !getenv("RX_VK_REACTIVE_KEEP_PASS") || atoi(getenv("RX_VK_REACTIVE_KEEP_PASS")) != 0;
+    return keep && color && refused_on.load(std::memory_order_acquire) == color &&
+           refused_in.load(std::memory_order_relaxed) == texture_frame_no();
+}
+
 bool begin_run(VkCommandBuffer cmd, Texture* color, uint32_t level, uint32_t layer, uint32_t width, uint32_t height) {
+    if (begin_run_now(cmd, color, level, layer, width, height)) {
+        refused_on.store(nullptr, std::memory_order_release);   // (another target's run: the refused one is asked again)
+        return true;
+    }
+    refused_in.store(texture_frame_no(), std::memory_order_relaxed);
+    refused_on.store(color, std::memory_order_release);
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) == 0)
+        logf("vk: reactive mask: no more runs this frame (%d at most): the draws after stay in their pass (RRUN1)",
+             reactive_policy::kMaxRuns);
+    return false;
+}
+
+namespace {
+bool begin_run_now(VkCommandBuffer cmd, Texture* color, uint32_t level, uint32_t layer, uint32_t width, uint32_t height) {
     State& s = st();
     std::lock_guard lk(s.mu);
     if (!color || !color->image || !width || !height) return false;
@@ -320,6 +351,7 @@ bool begin_run(VkCommandBuffer cmd, Texture* color, uint32_t level, uint32_t lay
     s.open_fast.store(true, std::memory_order_release);
     return true;
 }
+} // namespace
 
 void end_run(VkCommandBuffer cmd) {
     State& s = st();

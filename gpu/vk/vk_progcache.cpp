@@ -616,6 +616,10 @@ struct PackedSpirv {
     std::vector<uint8_t> z;
     size_t words = 0;
     uint64_t key = 0;
+    // (LAZYDISK1) z empty: the SPIR-V is read from its place in longshot_programs.bin for each build (Stage::code_at), the
+    // record's head checked first (its place and stored size)
+    int64_t at = 0, record_at = 0;
+    uint64_t record_size = 0;
 };
 bool driver_faulted_program(uint64_t key);                                                         // (vk_draw.cpp)
 bool lazy_modules_on() {
@@ -631,6 +635,39 @@ bool lazy_modules_on() {
 }
 namespace {
 std::atomic<int64_t> lazy_packed_bytes{0}, lazy_plain_bytes{0}, lazy_made{0};
+std::atomic<int64_t> lazy_filed{0}, lazy_filed_bytes{0}, lazy_file_reads{0}, lazy_file_ns{0}, lazy_file_bad{0};   // (LAZYDISK1)
+#ifdef __PROSPERO__
+/// (LAZYDISK1) n bytes of longshot_programs.bin at a place, through a handle of its own (pread: any number of threads at once)
+bool lazy_file_read(int64_t at, void* dst, size_t n) {
+    static const int fd = ::open(disk_path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    for (size_t got = 0; got < n;) {
+        const ssize_t r = ::pread(fd, (uint8_t*)dst + got, n - got, (off_t)(at + (int64_t)got));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+/// The SPIR-V of a stand-in kept by its place: its record's head as it was when it was read in, and a SPIR-V module there
+bool lazy_file_spirv(const PackedSpirv& p, std::vector<uint32_t>& spirv) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t head_size = (int64_t)(disk_zstd ? kZstdHead : 16);
+    bool ok = false;
+    for (int k = 0; k < 3 && !ok; k++) {   // (a read that fails is tried again: the pipeline it is for would be left out for good)
+        uint64_t head[2]{};
+        ok = lazy_file_read(p.record_at - head_size, head, sizeof head) && head[0] == p.key && head[1] == p.record_size &&
+             lazy_file_read(p.at, spirv.data(), spirv.size() * 4) && !spirv.empty() && spirv[0] == 0x07230203u;
+    }
+    lazy_file_reads.fetch_add(1, std::memory_order_relaxed);
+    lazy_file_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
+                           std::memory_order_relaxed);
+    if (!ok && lazy_file_bad.fetch_add(1, std::memory_order_relaxed) < 20)
+        logf("vk: program cache: the code of program %016llx at %lld did not read: its pipeline is not made (LAZYDISK1; "
+             "RX_VK_LAZY_FILE=0 keeps it in memory)", (unsigned long long)p.key, (long long)p.at);
+    return ok;
+}
+#endif
 bool lazy_tagged(VkShaderModule m) { return ((uintptr_t)m & 1) != 0; }
 const PackedSpirv* lazy_of(VkShaderModule m) { return reinterpret_cast<const PackedSpirv*>((uintptr_t)m & ~(uintptr_t)1); }
 /// The stand-in for a stage's SPIR-V, packed into st.packed; null when the program is one the driver faulted on (as make_module)
@@ -662,8 +699,15 @@ VkShaderModule lazy_make(VkShaderModule tagged) {
         std::vector<uint32_t>& v;
         ~Shrink() { if (v.capacity() > (4u << 20)) std::vector<uint32_t>().swap(v); }
     } shrink{spirv};
-    const size_t got = zstd_decompress_kept(spirv.data(), spirv.size() * 4, p->z.data(), p->z.size());
-    if (ZSTD_isError(got) || got != spirv.size() * 4) return VK_NULL_HANDLE;
+#ifdef __PROSPERO__
+    if (p->z.empty()) {   // (LAZYDISK1)
+        if (!lazy_file_spirv(*p, spirv)) return VK_NULL_HANDLE;
+    } else
+#endif
+    {
+        const size_t got = zstd_decompress_kept(spirv.data(), spirv.size() * 4, p->z.data(), p->z.size());
+        if (ZSTD_isError(got) || got != spirv.size() * 4) return VK_NULL_HANDLE;
+    }
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     ci.codeSize = spirv.size() * 4, ci.pCode = spirv.data();
     VkShaderModule m = VK_NULL_HANDLE;
@@ -777,6 +821,56 @@ void grave_sweep() {
     grave_sweep_locked(std::chrono::steady_clock::now());
 }
 }  // namespace
+// (2026-12-16, LAZYDISK1) The programs kept ready before the title (the ~2,300 mesh fallback ones) keep their modules for the
+// session: program_cache_drop_loaded leaves a fallback program alone, and program_cache_drop_modules is Linux's. Their SPIR-V,
+// packed, was the heap's largest owner: ~315 MB from the title to the end of every run (test.log: 200 MiB under one caller of
+// program_cache_load_some, "lazy modules: 2296645 KB of SPIR-V kept as 316783 KB packed"). Their pipelines are made by then; a
+// new state of one reads its two stages from longshot_programs.bin on the worker that builds it (a millisecond or so each).
+// Once, as play starts. The packing let go waits kPackedGrace, for a build that took the stand-in just before.
+// RX_VK_LAZY_FILE=0: kept in memory, as before
+void lazy_modules_to_file() {
+#ifdef __PROSPERO__
+    static const bool on = !getenv("RX_VK_LAZY_FILE") || env_on("RX_VK_LAZY_FILE");
+    if (!on || !lazy_modules_on() || !drop_packed_on() || disk_zstd || disk_path.empty()) return;
+    program_cache_flush();
+    uint32_t probe[2]{};
+    if (!lazy_file_read(0, probe, sizeof probe)) {
+        logf("vk: program cache: no second handle on %s: the programs' code stays in memory (LAZYDISK1)", disk_path.c_str());
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    size_t progs = 0, stages = 0;
+    int64_t bytes = 0;
+    {
+        std::lock_guard sk(shader_mu);
+        std::lock_guard lk(grave_mu);
+        for (auto& kv : programs)
+            for (auto& up : kv.second) {
+                if (!up || !up->ready.load(std::memory_order_acquire) || up->failed) continue;
+                bool any = false;
+                for (Stage& st : up->stages) {
+                    if (!st.packed || st.packed->z.empty() || !lazy_tagged(st.module) || !st.code_words || !st.code_at || !st.record_size)
+                        continue;
+                    auto p = std::make_shared<PackedSpirv>();
+                    p->words = (size_t)st.code_words, p->key = up->key;
+                    p->at = st.code_at, p->record_at = st.record_at, p->record_size = st.record_size;
+                    bytes += (int64_t)st.packed->z.size();
+                    // (a build reads the module once: the old stand-in, alive in the grave for now, or this one)
+                    std::shared_ptr<const PackedSpirv> old = std::move(st.packed);
+                    st.packed = p;
+                    st.module = reinterpret_cast<VkShaderModule>((uintptr_t)p.get() | 1);
+                    grave.emplace_back(now, std::move(old));
+                    stages++, any = true;
+                }
+                progs += any;
+            }
+    }
+    lazy_filed += (int64_t)stages, lazy_filed_bytes += bytes;
+    if (stages)
+        logf("vk: program cache: the code of %zu programs kept ready (%zu stages, %lld MB packed) read from the file when a new pipeline "
+             "needs it, not kept in memory (LAZYDISK1; RX_VK_LAZY_FILE=0: kept)", progs, stages, (long long)(bytes >> 20));
+#endif
+}
 void lazy_modules_install() {
     if (!lazy_modules_on() || real_graphics) return;
     real_graphics = vkx::vkCreateGraphicsPipelines, real_compute = vkx::vkCreateComputePipelines;
@@ -794,6 +888,11 @@ void lazy_modules_report() {
     if (drop_packed_on() && grave_freed_n.load(std::memory_order_relaxed))
         logf("vk: heap report: %lld packed SPIR-V of stages whose modules were let go freed, %lld KB (RX_VK_DROP_PACKED=0 keeps them)",
              (long long)grave_freed_n.load(std::memory_order_relaxed), (long long)(grave_freed_bytes.load(std::memory_order_relaxed) >> 10));
+    if (lazy_filed.load(std::memory_order_relaxed))
+        logf("vk: heap report: %lld stages' code kept by its place in the file, %lld MB not in memory; %lld read for builds, %.2f ms each, "
+             "%lld failed (LAZYDISK1)", (long long)lazy_filed.load(), (long long)(lazy_filed_bytes.load() >> 20),
+             (long long)lazy_file_reads.load(), lazy_file_reads.load() ? lazy_file_ns.load() / 1e6 / (double)lazy_file_reads.load() : 0.0,
+             (long long)lazy_file_bad.load());
     logf("vk: heap report: lazy modules: %lld KB of SPIR-V kept as %lld KB packed, %lld modules made for builds",
          (long long)(lazy_plain_bytes.load() >> 10), (long long)(lazy_packed_bytes.load() >> 10), (long long)lazy_made.load());
 }

@@ -88,6 +88,7 @@
 #include "longshot_env.h"
 #endif
 #include "vk_programs.h"
+#include "vk_progcache.h"   // (VSTAND1: the variants of a key)
 #include "vk_pipelines.h"
 #include "warm_bounded.h"
 #include "crash_markers.h"   // (the files that count the starts that crashed in a step: a close puts them back)
@@ -1499,6 +1500,8 @@ struct PipeEntry {
     std::atomic<uint32_t> area{0};      // (PR1: the area it was last drawn in, pr_area)
     std::atomic<bool> job_open{false};  // (PR1: a worker's build of it is queued or running: not let go)
     bool cached_rebuild = false;        // (2026-12-02, PR_WAIT: evicted by PR1/KR2, already in driver cache)
+    uint8_t waited = 0;                 // (WAITK1: 2 a draw of it waits for it when it is not made, 0 not seen to; the replay thread's)
+    uint64_t key = 0;                   // (WAITK1: its key in the notes; 0: one of its own, by the program object's address)
 };
 std::unordered_map<uint64_t, std::unique_ptr<PipeEntry>> pipelines;   // (the replay thread's)
 // (PR1, 2026-11-27, base PS5) Pipelines of areas left behind let go. Every pipeline made stayed for the session: 63.log made
@@ -1519,6 +1522,98 @@ std::vector<PrDead> pr_dead;   // (pr_dead_mu)
 std::unordered_set<uint64_t> pr_gone;   // (the keys let go, until asked for again: the replay thread's)
 int64_t pr_let_go = 0, pr_again = 0;
 std::atomic<int64_t> pr_destroyed{0};
+// (2026-12-16, WAITK1) The pipelines whose draws are waited for, not left out: a character's, the full-screen passes', a one-time map's,
+// those that write memory. test8 and test9: 1,050 of 1,100 waits in play (~1.8 ms each, up to 68 in one frame: the 60-150 ms hitches
+// when an enemy or Link's next state came up) were for pipelines that had been made already and let go: by PR1 above with the area they
+// were last drawn in, or by KR2 (kept_ready_pressure) before their first draw. So PR1 now keeps these for more areas (pr_must_areas),
+// KR2 lets them go last, under kMustLine only, and their keys are kept in longshot_waited.bin, so a start knows them before they are drawn.
+// At most kMustKeys of them (~55 KB each)
+struct MustWait {
+    std::mutex mu;
+    std::unordered_set<uint64_t> keys;
+    bool loaded = false, dirty = false;
+    int64_t saved_at = 0;
+} must_wait;
+constexpr size_t kMustKeys = 1600, kMustKept = 900;
+constexpr uint64_t kMustLine = 832ull << 20;   // (free memory under which they go as the others do: above the 768 MB reserve)
+// (2026-12-17, PIPEKEEP1) 481 of test22's 500 waits in play (497 of 500 in test21) were for pipelines drawn before and let go. The rule
+// was "not drawn in the last 3 areas": Hyrule Field, Zora's Domain, Kokiri Forest, Hyrule Field again let the field's own go at the
+// moment the field was entered, and 288 of those 391 were built again in its next two minutes, with the turns. They are 25-55 KB each.
+// Now they go by number: nothing while at most kKeepPipes are there (kKeepPipesLow in the memory guard's emergency), then only as many
+// as that is over, those whose draws are not waited for first, the longest ago drawn first, and still none of the last 3 areas.
+// (test23.log: kKeepPipesLow was taken under 832 MB free. An area's entry is the lowest moment of all, 469 MB there, 900 a few seconds
+// later: 1257 went on entering the field, 469 of them were made again in it, 47 % of that visit's lost time. 500 of them are ~12 MB)
+// RX_VK_PIPE_KEEP=<n>: that many; 0: by areas alone, as before
+constexpr size_t kKeepPipes = 5000, kKeepPipesLow = 2000;
+#ifdef __PROSPERO__
+extern "C" int hos_ps5_mem_emergency(void);   // (host/ps5/win32_ps5.c: the memory guard's emergency)
+#endif
+size_t pipe_keep() {
+    static const size_t v = getenv("RX_VK_PIPE_KEEP") ? (size_t)std::max(0, atoi(getenv("RX_VK_PIPE_KEEP"))) : kKeepPipes;
+    if (!v) return 0;
+#ifdef __PROSPERO__
+    if (hos_ps5_mem_emergency()) return std::min(v, kKeepPipesLow);
+#endif
+    return v;
+}
+std::string must_wait_path() { return cache_path("longshot_waited.bin"); }
+void must_wait_load() {   // (must_wait.mu held)
+    if (must_wait.loaded) return;
+    must_wait.loaded = true;
+    FILE* f = fopen(must_wait_path().c_str(), "rb");
+    if (!f) return;
+    uint64_t head[2]{};
+    std::vector<uint64_t> k(kMustKeys);
+    size_t n = 0;
+    if (fread(head, 8, 2, f) == 2 && head[0] == 0x32544957474E4F4Cull && head[1] == program_cache_stamp()) n = fread(k.data(), 8, k.size(), f);
+    fclose(f);
+    must_wait.keys.insert(k.begin(), k.begin() + (ptrdiff_t)n);
+    logf("vk: %zu pipelines known from before whose draws wait for them: kept ready (WAITK1, longshot_waited.bin)", n);
+}
+void must_wait_note(PipeEntry& e) {
+    e.waited = 2;
+    if (!e.key) return;
+    std::lock_guard lk(must_wait.mu);
+    must_wait_load();
+    if (must_wait.keys.size() < kMustKeys && must_wait.keys.insert(e.key).second) must_wait.dirty = true;
+}
+/// Once a present: the keys written out, on a worker, at most every 20 s
+void must_wait_save() {
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto out = std::make_shared<std::vector<uint64_t>>();
+    {
+        std::lock_guard lk(must_wait.mu);
+        if (!must_wait.dirty || now - must_wait.saved_at < 20) return;
+        must_wait.dirty = false, must_wait.saved_at = now;
+        *out = {0x32544957474E4F4Cull, program_cache_stamp()};
+        out->insert(out->end(), must_wait.keys.begin(), must_wait.keys.end());
+    }
+    jobs_push([out] {
+        const std::string path = must_wait_path(), tmp = path + ".tmp";
+        FILE* f = fopen(tmp.c_str(), "wb");
+        if (!f) return;
+        const bool ok = fwrite(out->data(), 8, out->size(), f) == out->size();
+        const bool closed = fclose(f) == 0;
+        if (!ok || !closed) return void(remove(tmp.c_str()));
+        remove(path.c_str());
+        if (rename(tmp.c_str(), path.c_str())) remove(tmp.c_str());
+    });
+}
+/// For how many areas a pipeline waited for is kept, now: as many as kMustKept of them allow, 10 at most, never fewer than the others
+uint32_t pr_must_areas(uint32_t g, uint32_t keep) {
+#ifdef __PROSPERO__
+    if (hos_ps5_direct_room() < kMustLine) return keep;
+#endif
+    size_t age[10]{}, sum = 0;
+    for (const auto& kv : pipelines)
+        if (kv.second->waited == 2) {
+            const uint32_t a = g - std::min(g, kv.second->area.load(std::memory_order_relaxed));
+            if (a < 10) age[a]++;
+        }
+    uint32_t n = 0;
+    while (n < 10 && (sum += age[n]) <= kMustKept) n++;
+    return std::max(n, keep);
+}
 int pr_keep() {
     static const int k = [] {
         const char* e = getenv("RX_VK_PIPE_AREAS");
@@ -3162,6 +3257,7 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
     pcache_init();
     PipeEntry* e = pipelines.emplace(key, std::make_unique<PipeEntry>()).first->second.get();
     e->prog.store(&p, std::memory_order_release);
+    e->key = own_key ? 0 : key;   // (WAITK1)
     e->area.store(pr_area.load(std::memory_order_relaxed), std::memory_order_relaxed);
     if (!pr_gone.empty() && pr_gone.erase(key)) pr_again++, e->cached_rebuild = true;   // (PR1/PR_WAIT: evicted, in driver cache)
     if (kr_freed_n.load(std::memory_order_acquire)) {   // (KR2: let go under memory pressure: a worker builds it, below)
@@ -4248,9 +4344,10 @@ int64_t st_view_kept, st_desc_kept;   // (2026-11-21: views and descriptor sets 
 /// cannot vouch for: a handle that resolved to no texture (the dummy, or the upload placeholder), or texel buffer views
 TLS_OBJECT(desc_texs, std::vector<const Texture*>)
 thread_local bool desc_texs_fragile = false;
+thread_local int desc_nothing = 0;   // (DREUSE1: handles that resolved to no texture, since the reuse last set it to 0)
 inline void desc_tex_note(uint32_t handle, const Texture* tex) {
     if (tex) desc_texs().push_back(tex);
-    else if (handle) desc_texs_fragile = true;
+    else if (handle) desc_texs_fragile = true, desc_nothing++;
 }
 /// Whether a descriptor set resolved at destroy generation `from` still stands at `to` for its textures
 bool desc_textures_kept(const std::vector<const Texture*>& texs, bool fragile, uint64_t from, uint64_t to) {
@@ -4333,6 +4430,11 @@ struct BankCache {
     uint64_t at = 0;
     VkBuffer buf = VK_NULL_HANDLE;   // (the stream it is in: a recording may have moved to a bigger one since)
     uint64_t bind_gen = ~0ull;   // (the bindings it was made for: the same and no new grid, the same bank)
+    // (BANKCACHE1, 2026-12-17: the Ice Cavern's icicles) how many of its first bytes are known to be bind_gen's. A program that
+    // reads less of the bank than the kept copy holds compared only its own part, and the whole copy was then taken as current:
+    // the next program that reads further got words from before the last binds. The icicles' vertex program read the light
+    // probes' address so: one of two used in turn, not the one its storage buffer was bound at, every other frame
+    uint32_t checked = 0;
     uint32_t grid[3]{};
     std::vector<uint8_t> bytes;
 };
@@ -4518,7 +4620,7 @@ VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_
         static const bool stage_gen_off = env_on("RX_VK_BANK_GEN_OFF");
         const int bank_stage = std::clamp(st.nvn_stage, 0, kNvnStages - 1);
         const uint64_t gen = stage_gen_off || bank_stage > 4 ? s.bind_gen : index == 2 ? s.tex_gen[bank_stage] : s.ssbo_gen[bank_stage];
-        if (!no_bank_cache && c.at != UINT64_MAX && c.bind_gen == gen && grid_same && c.size >= n) {
+        if (!no_bank_cache && c.at != UINT64_MAX && c.bind_gen == gen && grid_same && c.size >= n && c.checked >= n) {
             FINE_N(FC_BANK_GEN, 1);
             return {c.buf, c.at, n};
         }
@@ -4538,7 +4640,7 @@ VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_
             }
         if (c.at != UINT64_MAX && c.size >= n && c.bytes.size() >= n && !std::memcmp(c.bytes.data(), tmp.data(), n) &&
             c.prog != nullptr) {
-            c.bind_gen = gen;
+            c.bind_gen = gen, c.checked = n;
             std::memcpy(c.grid, s.grid, sizeof c.grid);
             FINE_N(FC_BANK_SAME, 1);
             return {c.buf, c.at, n};
@@ -4550,7 +4652,7 @@ VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_
         std::memcpy(cur->mapped + at, tmp.data(), n);
         c.bind_gen = gen;
         std::memcpy(c.grid, s.grid, sizeof c.grid);
-        c.prog = (const Program*)1, c.at = at, c.buf = cur->stream, c.size = n, c.bytes = tmp;
+        c.prog = (const Program*)1, c.at = at, c.buf = cur->stream, c.size = c.checked = n, c.bytes = tmp;
         return {cur->stream, at, n};
     }
     if (index == 1) {
@@ -4774,6 +4876,8 @@ struct DescWriter {
     std::vector<DepthSample> depth_samples;   // (DS1: all sampled depth/stencil textures and their imgs[] slot; none with the switch off)
     const Program* prog = nullptr;   // (the program they were built for: a dispatch builds its own over a draw's)
     bool unbindable_image = false;   // (Longshot #3048: an image bind_descriptors refuses)
+    const void* plan = nullptr;      // (DREUSE1: the plan whose writes these are: kept for the program's next draw)
+    uint64_t kept_id = 0;            // (DREUSE1: the record the images are from, 0: built)
     DescWriter() {
         writes.reserve(32);
         bufs.reserve(48);
@@ -4785,6 +4889,7 @@ struct DescWriter {
         writes.clear(), bufs.clear(), imgs.clear(), views.clear(), depth_samples.clear();
         prog = nullptr;
         unbindable_image = false;
+        plan = nullptr, kept_id = 0;
     }
 };
 TLS_OBJECT(dw, DescWriter)
@@ -5044,11 +5149,15 @@ struct PassRec {
     uint32_t count = 0, draws = 0, clears = 0;
 };
 struct FrameData {
+    // (OBJDIFF1) each draw's per-object constants (bank 4, 256 bytes), by program, stage and its place among that program's draws
+    struct Obj { uint64_t addr = 0; std::array<uint32_t, 64> w{}; };
+    std::unordered_map<uint64_t, Obj> objs;
+    std::unordered_map<uint64_t, uint32_t> obj_n;
     std::unordered_map<BindKey, BindVal, BindKeyHash> binds;
     std::unordered_map<uint64_t, PassRec> passes;
     int64_t draws = 0, cube_skips = 0, ddummy = 0, dummy_tex = 0, ptrsup = 0, tbl_dnul = 0, sb_unb = 0;
     uint64_t frame_no = 0;
-    void clear() {
+    void clear() { objs.clear(), obj_n.clear();
         binds.clear(); passes.clear();
         draws = cube_skips = ddummy = dummy_tex = ptrsup = tbl_dnul = sb_unb = 0;
         frame_no = 0;
@@ -5096,6 +5205,7 @@ void note_pass(uint64_t first_prog, uint32_t w, uint32_t h, uint32_t fmt, const 
     if (dt) r.d_gpu = dt->gpu;
 }
 
+std::unordered_map<uint64_t, std::pair<uint64_t, int>> g_obj_prog;   // (OBJDIFF1: who a key is; g_mu)
 void note_ub(uint64_t prog, int stage, uint32_t ub_idx, uint64_t addr, uint64_t size) {
     const int s = g_slot.load(std::memory_order_relaxed);
     if (s < 0 || s >= 4 || !addr || !size) return;
@@ -5112,6 +5222,14 @@ void note_ub(uint64_t prog, int stage, uint32_t ub_idx, uint64_t addr, uint64_t 
     v.count++;
     v.sig_fold ^= mix64(size ^ (ok ? 1ull : 0ull));
     v.data_fold ^= mix64(h);
+    if (ub_idx == 4 && ok && n == sizeof buf && g_f[s].objs.size() < 6000) {   // (OBJDIFF1)
+        const uint64_t who = mix64(prog) ^ (uint64_t)stage * 0x9E3779B97F4A7C15ull;
+        FrameData::Obj& o = g_f[s].objs[who ^ mix64(++g_f[s].obj_n[who])];
+        o.addr = addr;
+        std::memcpy(o.w.data(), buf, sizeof buf);
+        o.w[63] = buf[63];
+        g_obj_prog[who] = {prog, stage};
+    }
 }
 
 void note_sb(uint64_t prog, int stage, uint32_t sb_idx, uint64_t addr, uint64_t size, bool bound, bool written) {
@@ -5273,6 +5391,47 @@ void analyze_and_log() {
             }
         }
     }
+    {   // (OBJDIFF1, 2026-12-17: the Ice Cavern's icicles) the draws whose per-object constants go A, B, A, B, and the words that do
+        int alike = 0, steady = 0, alt = 0, told = 0;
+        std::unordered_map<uint32_t, int> words;   // (word -> the draws it alternates in)
+        for (const auto& [who, np] : g_obj_prog) {
+            const auto c0 = g_f[0].obj_n.find(who);
+            if (c0 == g_f[0].obj_n.end()) continue;
+            for (uint32_t i = 1; i <= c0->second; i++) {
+                const uint64_t k = who ^ mix64(i);
+                const auto a = g_f[0].objs.find(k), b = g_f[1].objs.find(k), c = g_f[2].objs.find(k), d = g_f[3].objs.find(k);
+                if (a == g_f[0].objs.end() || b == g_f[1].objs.end() || c == g_f[2].objs.end() || d == g_f[3].objs.end()) continue;
+                if (a->second.w != c->second.w || b->second.w != d->second.w) { steady++; continue; }   // (moves, or another order)
+                if (a->second.w == b->second.w) { alike++; continue; }
+                alt++;
+                std::string line;
+                int n = 0;
+                for (uint32_t w = 0; w < 64; w++) {
+                    const uint32_t x = a->second.w[w], y = b->second.w[w];
+                    if (x == y) continue;
+                    words[w]++;
+                    if (n++ < 10) {
+                        float fx, fy;
+                        std::memcpy(&fx, &x, 4), std::memcpy(&fy, &y, 4);
+                        char t[96];
+                        snprintf(t, sizeof t, " +%#x %08x/%08x (%g/%g)", w * 4, x, y, fx, fy);
+                        line += t;
+                    }
+                }
+                if (told++ < 24) {
+                    float px[3];
+                    for (int q = 0; q < 3; q++) std::memcpy(&px[q], &a->second.w[3 + 4 * q], 4);
+                    logf("[FLASH_DIAG] OBJ A<->B: prog=%016llx st=%d draw %u at %.2f %.2f %.2f, %#llx / %#llx: %d words:%s", (unsigned long long)np.first,
+                         np.second, i, px[0], px[1], px[2], (unsigned long long)a->second.addr, (unsigned long long)b->second.addr, n, line.c_str());
+                }
+            }
+        }
+        std::string all;
+        for (uint32_t w = 0; w < 64; w++)
+            if (auto it = words.find(w); it != words.end()) all += " +" + std::to_string(w * 4) + ":" + std::to_string(it->second);
+        logf("[FLASH_DIAG] objects: %d draws with the same constants every frame, %d changing, %d alternating (OBJDIFF1); by byte:%s", alike,
+             steady, alt, all.c_str());
+    }
     logf("[FLASH_DIAG] summary: p2_pass=%d p2_crit_tex_tbl=%d p2_sb_ub=%d p2_pingpong=%d (scanned %zu keys)",
          p_logged, crit_logged, data_logged, pp_logged, g_f[0].binds.size());
 }
@@ -5353,6 +5512,7 @@ uint32_t handle_table_live_count(const NvnState& s, const Stage& st, uint32_t pr
     // table and leave every element unbound)
     uint32_t header[3]{};
     if (!ub_read(base, header, sizeof header)) return count;
+    if (light_table_diag()) light_table_seen(base);   // (GRIDDIAG1: where the game's light tables are, for vk_replay.cpp's log)
     const uint32_t live = handle_table_live(count, rel0, rel1, size, header[0], header[2]);
     if (live >= count) return count;
     {   // (once a program, 64 at most: which programs the count cuts, for the log)
@@ -5481,7 +5641,169 @@ void tex_memo_log(TexMemo& m) {
          (long long)m.kept, (long long)tm_check_n.load(), (long long)tm_check_diff.load());
     m.hits = m.misses = m.stores = m.touched = m.kept = 0;
 }
+void dreuse_mismatch(const Texture* tex);   // (vk_draw_reuse.h)
+// ---- (FRAMECMP1, 2026-12-17: the Ice Cavern's icicles, dark every other frame with the same passes, draws and textures) A dumped
+// frame's draws and dispatches in order with the buffers and textures each one's programs read, and the bytes of each buffer once,
+// in buffers.bin beside the dump's pictures: two frames of a run compared draw by draw say whose input changed. Only while a dump
+// runs. A record: "FCMP", its kind (0 a build, 1 uniform, 2 storage, 3 texture), the frame, the dump's step, the build's number in the
+// frame, the program, stage << 16 | slot, the address, the size, the hash, how many bytes follow (0: these bytes came before)
+namespace frame_cmp {
+struct Rec {
+    uint32_t magic, kind, frame, step, build, where;
+    uint64_t prog, addr, size, hash;
+    uint32_t bytes, pad;
+};
+static_assert(sizeof(Rec) == 64);
+std::mutex mu;
+FILE* f = nullptr;
+std::string at;
+uint64_t frame = 0, written = 0;
+uint32_t build_no = 0;
+std::unordered_set<uint64_t> had;                               // (contents written already, by hash)
+std::unordered_map<uint64_t, uint64_t> seen_here;               // (storage buffers hashed in this frame: address and size -> hash)
+bool open_file() {   // (mu held)
+    if (at != dump_folder()) {
+        if (f) fclose(f);
+        at = dump_folder(), had.clear(), seen_here.clear(), written = 0, frame = 0;
+        f = fopen((at + "/buffers.bin").c_str(), "wb");
+        logf("vk: frame compare: the dump's buffers to %s/buffers.bin: %s", at.c_str(), f ? "open" : "NOT opened");
+    }
+    if (f && frame != texture_frame_no()) {
+        frame = texture_frame_no(), build_no = 0, seen_here.clear();
+        fflush(f);
+    }
+    return f != nullptr;
+}
+void put(uint32_t kind, uint64_t prog, uint32_t where, uint64_t addr, uint64_t size, uint64_t hash, const void* data, uint32_t n) {
+    Rec r{0x504D4346u, kind, (uint32_t)frame, (uint32_t)dump_seq(), build_no, where, prog, addr, size, hash, n, 0};
+    fwrite(&r, sizeof r, 1, f);
+    if (n) fwrite(data, 1, n, f), written += n;
+}
+void build(uint64_t prog) {
+    std::lock_guard lk(mu);
+    if (!open_file()) return;
+    build_no++;
+    put(0, prog, 0, 0, 0, 0, nullptr, 0);
+}
+void buffer(uint32_t kind, uint64_t prog, int stage, uint32_t slot, uint64_t addr, uint64_t size, bool by_gpu) {
+    std::lock_guard lk(mu);
+    if (!f || !addr || !size) return;
+    const uint32_t where = (uint32_t)stage << 16 | (slot & 0xFFFFu);
+    if (by_gpu) return put(kind, prog, where, addr, size, 0, nullptr, 0);   // (a buffer its own program writes: not the CPU's to say)
+    const uint64_t n = std::min<uint64_t>(size, kind == 1 ? 8192 : 131072) & ~3ull;
+    const uint64_t key = addr * 0x9E3779B97F4A7C15ull ^ size;
+    if (kind == 2)
+        if (auto it = seen_here.find(key); it != seen_here.end()) return put(kind, prog, where, addr, size, it->second, nullptr, 0);
+    static thread_local std::vector<uint8_t> b;
+    b.resize((size_t)n);
+    if (!n || !ub_read(addr, b.data(), n)) return put(kind, prog, where, addr, size, 1, nullptr, 0);
+    uint64_t h = 1469598103934665603ull ^ n;
+    for (size_t i = 0; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, b.data() + i, 8);
+        h = (h ^ w) * 1099511628211ull, h ^= h >> 29;
+    }
+    if (kind == 2) seen_here[key] = h;
+    const bool store = written < (192ull << 20) && had.insert(h).second;
+    put(kind, prog, where, addr, size, h, b.data(), store ? (uint32_t)n : 0);
+}
+void texture(uint64_t prog, int stage, uint32_t slot, uint32_t handle, const Texture* t) {
+    std::lock_guard lk(mu);
+    if (!f) return;
+    put(3, prog, (uint32_t)stage << 16 | (slot & 0xFFFFu), t ? t->gpu : 0,
+        t ? (uint64_t)t->id << 32 | (uint64_t)(t->width & 0xFFFF) << 16 | (t->height & 0xFFFF) : 0, handle, nullptr, 0);
+}
+}   // namespace frame_cmp
+/// (GPUTRUTH1, 2026-12-17: the Ice Cavern's icicles) RX_VK_DUMP_GPU=<prog>,...: in a dumped frame, right before the first two
+/// draws of those programs, the GPU's own copy of every buffer the draw is bound to (the descriptors as they are, driver banks
+/// too), of its vertex streams, and of 64 KB behind each pointer its small storage buffers hold, to <folder>/gpu.bin; and
+/// pictures of the textures the GPU wrote that it samples. The kinds: 1 uniform, 2 storage, 4 vertex stream, 5 behind a pointer
+namespace gpu_truth {
+std::vector<uint64_t>& wanted() {
+    static std::vector<uint64_t> v = [] {
+        std::vector<uint64_t> w;
+        if (const char* e = getenv("RX_VK_DUMP_GPU"))
+            for (const char* q = e; *q;) {
+                char* end = nullptr;
+                const uint64_t k = strtoull(q, &end, 16);
+                if (end == q) break;
+                w.push_back(k);
+                q = *end == ',' ? end + 1 : end;
+            }
+        return w;
+    }();
+    return v;
+}
+void before_draw(VkCommandBuffer cmd, const NvnState& s, const Program& p) {
+    const std::vector<uint64_t>& w = wanted();
+    if (w.empty() || std::find(w.begin(), w.end(), p.key) == w.end()) return;
+    static uint64_t frame = ~0ull;
+    static std::unordered_map<uint64_t, uint32_t> done;                  // (program -> its draws taken in this frame)
+    static std::unordered_map<uint64_t, uint32_t> big;                   // (a range over 1 MB -> the program it was taken for)
+    if (frame != texture_frame_no()) frame = texture_frame_no(), done.clear(), big.clear();
+    const uint32_t nth = done[p.key]++;
+    if (nth >= 2) return;
+    end_pass(cmd);
+    full_barrier(cmd);
+    DumpRange h;
+    h.frame = (uint32_t)frame, h.draw = nth, h.prog = p.key;
+    const auto take = [&](VkBuffer b, uint64_t off, uint64_t n, uint32_t kind, uint32_t slot, uint64_t addr) {
+        if (!b || b == zero_buffer || !n || n == VK_WHOLE_SIZE) return;
+        h.kind = kind, h.slot = slot, h.addr = addr, h.off = off & ~3ull, h.range = n;
+        h.bytes = (uint32_t)std::min<uint64_t>(n, 12ull << 20);
+        if (h.bytes > (1u << 20)) {   // (the light grid: once for each program, not for each of its draws)
+            const uint64_t key = (uint64_t)(uintptr_t)b * 31 + off * 7 + p.key;
+            if (big[key]++) return;
+        }
+        dump_range(cmd, b, h);
+    };
+    const DescWriter& out = dw();
+    for (const VkWriteDescriptorSet& wr : out.writes) {
+        if (wr.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && wr.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) continue;
+        const bool ub = wr.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        for (uint32_t i = 0; i < std::min(wr.descriptorCount, 4u) && wr.pBufferInfo; i++)
+            take(wr.pBufferInfo[i].buffer, wr.pBufferInfo[i].offset, wr.pBufferInfo[i].range, ub ? 1 : 2, wr.dstBinding << 8 | i, 0);
+    }
+    for (uint32_t i = 0; i < 16; i++) {
+        const uint64_t a = s.vbuf[i].address, n = std::min<uint64_t>(s.vbuf[i].size, 262144) & ~3ull;
+        if (!a || !n) continue;
+        const BufferRef b = gpu_buffer_bind(a & ~3ull, n, false);
+        if (b) take(b.buffer, b.offset, n, 4, i, a);
+    }
+    for (const Stage& st : p.stages) {
+        const int ns = std::clamp(st.nvn_stage, 0, kNvnStages - 1);
+        for (uint32_t i = 0; i < 16; i++) {
+            const nvn_p_bind_buf& sb = s.ssbo[ns][i];
+            if (!sb.addr || !sb.size || sb.size > 0x140) continue;
+            uint64_t q[40]{};
+            const uint32_t words = (uint32_t)(sb.size / 8);
+            if (!ub_read(sb.addr, (uint8_t*)q, words * 8)) continue;
+            for (uint32_t k = 0; k < words; k++) {
+                if ((q[k] & 3) || q[k] < (1ull << 32) || q[k] >= (1ull << 40) || !host->gpu_guest(q[k])) continue;
+                const uint64_t end = gpu_pool_end(q[k]);
+                if (end <= q[k]) continue;
+                const uint64_t n = std::min<uint64_t>(end - q[k], 65536) & ~3ull;
+                if (const BufferRef b = gpu_buffer_bind(q[k], n, false)) take(b.buffer, b.offset, n, 5, (uint32_t)ns << 16 | i << 8 | k, q[k]);
+            }
+        }
+    }
+    logf("vk: gpu truth: program %016llx draw %u of step %d: %zu descriptors", (unsigned long long)p.key, nth, dump_seq(), out.writes.size());
+    full_barrier(cmd);
+    if (!nth) {
+        char what[64];
+        snprintf(what, sizeof what, "gin_%016llx", (unsigned long long)p.key);
+        static thread_local std::vector<const Texture*> once;
+        once.clear();
+        for (const Texture* t : draw_sampled()) {
+            if (!t || t->type != VK_IMAGE_TYPE_2D || t->width > 2048 || std::find(once.begin(), once.end(), t) != once.end()) continue;
+            once.push_back(t);
+            dump_image(cmd, const_cast<Texture*>(t), 0, 0, what);
+        }
+    }
+}
+}   // namespace gpu_truth
 void build_descriptors(const NvnState& s, const Program& p) {
+    if (dump_on()) frame_cmp::build(p.key);   // (FRAMECMP1)
     if (p.key == 0x435a0138b9013040ull || p.key == 0x592079442d7129daull) meter_out = {};
     // (longshot) the thread's writer asked for once: each dw() is a thread-local lookup, a call in a shared library, and a
     // build made dozens of them
@@ -5541,6 +5863,10 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 const auto t0 = slow_desc_timing() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 out.bufs.push_back(uniform_range(s, st, d.index + k));
                 if (slow_desc_timing()) slow_descriptor(t0, "uniform buffer", d.index + k, out.bufs.back().range);
+                if (dump_on() && d.index + k >= 3 && d.index + k < 3 + 16) {   // (FRAMECMP1)
+                    const nvn_p_bind_buf& ub = s.ubo[std::clamp(ns, 0, kNvnStages - 1)][d.index + k - 3];
+                    frame_cmp::buffer(1, p.key, ns, d.index + k, ub.addr, ub.size, false);
+                }
                 if (flash_diag::active()) {
                     const uint32_t u = d.index + k;
                     if (u >= 3 && u < 8) {
@@ -5779,6 +6105,9 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 out.bufs.push_back(b ? VkDescriptorBufferInfo{b.buffer, b.offset, n}
                                     : VkDescriptorBufferInfo{dev.null_descriptor ? VK_NULL_HANDLE : zero_buffer, 0,
                                                              dev.null_descriptor ? VK_WHOLE_SIZE : 16});
+                if (dump_on() && addr && plausible)   // (FRAMECMP1)
+                    frame_cmp::buffer(2, p.key, ns, ((uint32_t)(&d - info.storage_buffers_descriptors.data()) << 8) | (k & 0xFFu), addr, size,
+                                      d.is_written);
                 if (flash_diag::active() && (d.count == 1 || addr))
                     flash_diag::note_sb(p.key, ns, ((uint32_t)(&d - info.storage_buffers_descriptors.data()) << 8) | (k & 0xFFu),
                                         addr, b ? n : size, b.buffer != VK_NULL_HANDLE, d.is_written);
@@ -5855,6 +6184,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 std::fill(table.begin() + live, table.end(), 0u);
             }
             uint32_t prev_handle = 0;
+            Texture* prev_nothing = nullptr;   // (DREUSE1: the texture the last handle named, bound as nothing for its format)
             VkImageView prev_view = VK_NULL_HANDLE;
             Texture* prev_tex = nullptr;
             bool have_prev = false;
@@ -5930,8 +6260,11 @@ void build_descriptors(const NvnState& s, const Program& p) {
                         if (told++ < 8)
                             logf("vk: handle table: element %u of program %016llx names texture #%u (format %d) for a depth "
                                  "comparison: bound as nothing", k, (unsigned long long)p.key, tex->id, (int)tex->format);
+                        prev_nothing = tex;
                         view = VK_NULL_HANDLE, tex = nullptr;
                         fd_tbl_dnul++;
+                    } else {
+                        prev_nothing = nullptr;
                     }
                     if (is_table) prev_handle = handle, prev_view = view, prev_tex = tex, have_prev = true;
                 }
@@ -5944,6 +6277,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                              "entries than the array, and those take this texture (said once)", k, (unsigned long long)p.key,
                              tex ? tex->id : 0);
                 }
+                if (prev_nothing && is_table) dreuse_mismatch(prev_nothing);   // (DREUSE1: nothing bound, and why)
                 desc_tex_note(handle, view ? tex : nullptr);   // (2026-11-21)
                 if (dump_on()) dump_input('t', (uint32_t)(out.imgs.size() - 0), handle, view ? tex : nullptr);
                 if (view && tex && trace_tex_wanted(tex)) trace_tex_hit = tex;
@@ -5985,6 +6319,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                              (long long)n, (long long)st_depth_dummy_null.load());
                 }
                 if (!view) view = dummies.view[(int)vt], st_dummy_textures += handle != 0;
+                if (dump_on()) frame_cmp::texture(p.key, ns, (fd_tex_desc_idx << 8) | (k & 0xFFu), handle, fd_was_null ? nullptr : tex);   // (FRAMECMP1)
                 if (flash_diag::active()) {
                     if (is_table) {
                         if (!fd_was_null) fd_tbl_nn++;
@@ -6051,6 +6386,8 @@ void build_descriptors(const NvnState& s, const Program& p) {
     }
 }
 
+#include "vk_draw_reuse.h"   // (2026-12-16, DREUSE1: draws reused between frames)
+
 /// Binds the descriptors built: pushed, or a set from the recording's pool
 // (push descriptors keep what is not pushed again: a program drawn again pushes only the bindings that changed,
 // while nothing else was bound at its bind point in this command buffer)
@@ -6058,6 +6395,7 @@ struct Pushed {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     size_t n = 0;                                // (the writes as pushed)
+    uint64_t kept_id = 0;                        // (DREUSE1: the record their images were from, 0: built)
     std::vector<std::vector<uint64_t>> writes;   // (each write's descriptors, as pushed; RX_VK_PUSH_STATE_OLD=1)
     // (longshot) the same in one vector of words and where each write's begin: a program change was a vector of vectors resized to the
     // new program's writes, each new one grown word by word (3 allocations a write, and the ones cut off freed: a dozen of each a draw)
@@ -6115,6 +6453,13 @@ VkResult extern_guarded_graphics(VkPipelineCache cache, const VkGraphicsPipeline
     return guarded_graphics(cache, ci, pl);
 }
 VkResult extern_guarded_compute(VkPipelineCache cache, const VkComputePipelineCreateInfo* ci, VkPipeline* pl) {
+#ifdef __PROSPERO__
+    // (2026-12-16, PCHOLE1) The renderer's own compute shaders (frame generation, FSR's inputs, the textures' and the write-back's
+    // passes) asked with no cache at all: kept by the driver's disk cache alone, compiled again whenever that was dropped, some of
+    // them at their first use in play. Through the cache kept across runs, as every other pipeline. RX_VK_OWN_PIPE_CACHE=0: as before
+    static const bool kept = !getenv("RX_VK_OWN_PIPE_CACHE") || atoi(getenv("RX_VK_OWN_PIPE_CACHE")) != 0;
+    if (!cache && kept) return cached_compute(ci, pl);
+#endif
     return guarded_compute(cache, ci, pl);
 }
 VkResult extern_guarded_shader_module(const VkShaderModuleCreateInfo* ci, VkShaderModule* m) {
@@ -6198,7 +6543,7 @@ bool bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint bp, const Program
                     vkCmdPushDescriptorSetKHR(cmd, bp, p.layout, 0, (uint32_t)wr.writes.size(), wr.writes.data());
                 }
             }
-            ps.cmd = cmd, ps.layout = p.layout, ps.n = wr.writes.size();
+            ps.cmd = cmd, ps.layout = p.layout, ps.n = wr.writes.size(), ps.kept_id = 0;
             if (old_state) {
                 ps.writes.resize(wr.writes.size());
                 for (size_t i = 0; i < wr.writes.size(); i++) write_words(wr.writes[i], ps.writes[i]);
@@ -6399,10 +6744,12 @@ bool bind_descriptors_lean(VkCommandBuffer cmd, VkPipelineBindPoint bp, const Pr
                 vkCmdPushDescriptorSetKHR(cmd, bp, p.layout, 0, (uint32_t)wr.writes.size(), wr.writes.data());
             }
         }
-        ps.cmd = cmd, ps.layout = p.layout, ps.n = wr.writes.size();
+        ps.cmd = cmd, ps.layout = p.layout, ps.n = wr.writes.size(), ps.kept_id = wr.kept_id;
         pushed_words_store(ps, wr.writes);
         return true;
     }
+    const bool same_record = wr.kept_id && wr.kept_id == ps.kept_id;   // (DREUSE1: only its buffers can differ)
+    ps.kept_id = wr.kept_id;
     static const bool ub_every = ub_snapshot_wanted() && ub_snap_dedup_mode() == 1;
     const auto again = [&](const VkWriteDescriptorSet& w) { return ub_every && w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; };
     const size_t nw = wr.writes.size();
@@ -6412,6 +6759,7 @@ bool bind_descriptors_lean(VkCommandBuffer cmd, VkPipelineBindPoint bp, const Pr
     if (!use_stack) changed_heap.reserve(nw);
     uint32_t changed_n = 0;
     for (size_t i = 0; i < nw; i++) {
+        if (same_record && wr.writes[i].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
         const uint64_t* end = ps.words.data() + (i + 1 < ps.at.size() ? ps.at[i + 1] : ps.words.size());
         const int same = lean_words_same_store(wr.writes[i], ps.words.data() + ps.at[i], end);
         if (same < 0) {
@@ -6672,6 +7020,7 @@ struct Pass {
     std::vector<const Texture*> sampled;   // First six distinct samples for pass tracing only.
     uint16_t sampled_targets = 0;          // (colour i bit i, depth bit 8: targets earlier draws sampled)
     uint16_t written = 0;                  // (its targets written so far: colour i bit i, depth bit 8)
+    uint16_t sampled_alone = 0;            // (FBRUN1: of sampled_targets, those a draw sampled without writing them itself)
     uint64_t rt_serial = ~0ull;
 };
 TLS_OBJECT(pass, Pass)
@@ -6983,7 +7332,7 @@ void begin_pass(VkCommandBuffer cmd, const Targets& at, VkImageAspectFlags depth
     ps.draws = 0, ps.format0 = at.n ? at.color_format[0] : at.depth_format;
     ps.wm_or = 0, ps.wm_n = 0;
     ps.clears = 0, ps.first_prog = 0;
-    ps.sampled.clear(), ps.sampled_targets = 0, ps.written = 0;
+    ps.sampled.clear(), ps.sampled_targets = 0, ps.written = 0, ps.sampled_alone = 0;
     vkCmdBeginRendering(cmd, &ri);
     ps.open = true;
     st_passes++;
@@ -7778,6 +8127,8 @@ void reactive_scene_draw(VkCommandBuffer cmd, const Program& p, const NvnState& 
         reactive_policy::classify(target_write_mask(p, s, 0) != 0, (s.color.blend_en & 1) != 0, s.ds.dt != 0, s.ds.dw != 0);
     if (kind == reactive_policy::kTransparent) {
         if (!reactive::run_open_on(at.color[0])) {
+            if (reactive::run_refused(at.color[0])) return;   // (RRUN1: nothing would be recorded: the pass stays open)
+            if (pass().open) gprof_count("the reactive mask's run begins", p.key);
             end_pass(cmd);   // (a copy / run-close dispatch cannot run inside a pass)
             reactive::begin_run(cmd, at.color[0], at.color_level[0], at.color_layer[0], at.width, at.height);
         }
@@ -7785,6 +8136,7 @@ void reactive_scene_draw(VkCommandBuffer cmd, const Program& p, const NvnState& 
     }
     if (reactive_policy::closes_run(kind) && reactive::run_open()) {
         // Close the open 3D transparent run right before any opaque or full-screen non-depth-tested fog/post draw
+        if (pass().open) gprof_count("the reactive mask's run ends", p.key);
         end_pass(cmd);
         reactive::end_run(cmd);
     }
@@ -7842,11 +8194,29 @@ uint16_t draw_hazards(VkCommandBuffer cmd, const Program& p, const NvnState& s, 
     const char* kind = (samples & ps.written & ~writes) ? "samples a target the pass wrote" : nullptr;
     if (!kind && writes_sampled_target(writes, ps.sampled_targets))
         kind = "writes a target an earlier draw sampled";
+    // (2026-12-16, FBRUN1) A run of draws that each read a target they write themselves (the snow of the frozen Zora's Domain,
+    // bbd5783b98fde528: 146 in a row). Each such draw is left as it is (above), but the next one then "wrote a target an earlier
+    // draw sampled" and got a pass of its own behind a barrier: a small draw of two long shaders takes ~105 us alone, whatever its
+    // size, 15 ms a frame of the GPU for what overlaps in one pass (test4.log: 510 passes, 47 ms; with RX_VK_NO_PASS_HAZARDS=1,
+    // test5.log: 287 and 27). The game puts no barrier between them (one of its own ends the pass, as ever), so they stay in one
+    // pass. Only where every target in question is both read and written by this draw and by each draw before it that read it: a
+    // draw that only reads a target, before or after one that writes it, gets its own pass as before.
+    // RX_VK_FEEDBACK_RUNS=0: as before
+    static const bool runs = !getenv("RX_VK_FEEDBACK_RUNS") || atoi(getenv("RX_VK_FEEDBACK_RUNS")) != 0;
+    const uint16_t conflict = writes & ps.sampled_targets;
+    if (kind && runs && !(samples & ps.written & ~writes) && !(conflict & ~samples) && !(conflict & ps.sampled_alone)) {
+        static std::atomic<int> told{0};
+        if (told.load(std::memory_order_relaxed) < 4 && told.fetch_add(1, std::memory_order_relaxed) < 4)
+            logf("vk: draws that read the targets they write (mask %#x, program %016llx, %ux%u) kept in one pass (FBRUN1, "
+                 "RX_VK_FEEDBACK_RUNS=0: a pass each)", (unsigned)conflict, (unsigned long long)p.key, ps.width, ps.height);
+        kind = nullptr;
+    }
     if (!kind) return writes;
     static int logged;
     if (logged++ < 8)
         logf("vk: a draw (program %016llx) %s, after %d draws of the pass (%ux%u): a pass of its own", (unsigned long long)p.key,
              kind, ps.draws, ps.width, ps.height);
+    gprof_count(kind, p.key);   // (PASSEND1)
     end_pass(cmd);
     return writes;
 }
@@ -9372,7 +9742,7 @@ bool fb_gate_ready() {
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT, ci.stage.module = m, ci.stage.pName = "main";
         ci.layout = fb_gate_layout;
-        if (vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &fb_gate_pipeline) != VK_SUCCESS)
+        if (extern_guarded_compute(VK_NULL_HANDLE, &ci, &fb_gate_pipeline) != VK_SUCCESS)   // (PCHOLE1)
             fb_gate_pipeline = VK_NULL_HANDLE;
         vkDestroyShaderModule(dev.device, m, nullptr);
         logf("vk: mesh fallback: record gate %s", fb_gate_pipeline ? "ready" : "could not be made: indirect fallback draws stay as before");
@@ -9535,6 +9905,7 @@ bool fallback_shared() {
 thread_local VkBuffer fallback_draw_records = VK_NULL_HANDLE;   // (the last fallback_record's: its header is the draw's command)
 thread_local uint32_t fallback_sub = 0, fallback_subs = 1;   // (base PS5, RX_VK_FB_MULTI: the record this draw() pass is on, of how many)
 thread_local bool fallback_multi = false;
+thread_local VkDeviceSize fallback_draw_offset = 0;   // (FBATCH1: where in fallback_draw_records: a batched draw's slice, else 0)
 
 uint32_t fallback_task_groups(const Program& p) {
     return Shader::Backend::SPIRV::MESH_FALLBACK_CAPACITY / std::max(1u, p.fallback_task_threads);
@@ -9791,6 +10162,19 @@ bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d) {
         vkCmdPipelineBarrier2(cmd, &di);
     };
     end_pass(cmd);
+    // (2026-12-16, FBSPAN1) the fallback's compute in the pass report by its program: it was "glue the spans do not name", 10 ms of
+    // the frozen Zora's Domain's 28 (test2.log). Nothing is recorded without RX_VK_PASS_TIMING
+    struct FallbackSpan {
+        VkCommandBuffer cmd;
+        uint64_t key;
+        bool on;
+        ~FallbackSpan() {
+            if (!on) return;
+            char label[64];
+            snprintf(label, sizeof label, "fallback compute prog %016llx", (unsigned long long)key);
+            gprof_end(cmd, label);
+        }
+    } fallback_span{cmd, p.key, gprof_on() && gprof_begin(cmd)};
     // (the shared pair: the last fallback draw on it, of any program of this thread, has read it before it is reset)
     fb_barrier(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
@@ -9888,6 +10272,313 @@ bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d) {
     }
     return true;
 }
+
+} // namespace
+static bool writes_memory(const Program& p);   // (below)
+namespace {
+// ---- (2026-12-16, FBATCH1) The mesh fallback's draws in batches: their compute side by side ----
+// After Longshot #3490 (gpu/vk/fallback_overlap.h there). Each small mesh draw ran alone: its header, its task stage, its mesh
+// stage and its draw each behind a barrier, the GPU waiting for one wave's way through a long shader every time. In the frozen
+// Zora's Domain two runs of 74 such draws took about 9 ms of the GPU (test4.log, frame 4350). Up to 8 in a row now wait for one
+// another: their headers, then their task stages, then their mesh stages are recorded side by side, then they are drawn in
+// their order, in one pass when nothing else ends it.
+// Longshot's shaders divide their line layout by a pushed shift, a change of the stamped translator. Here it needs none: our
+// records lie one after another (record r at the header + r * its words), so a slice of the records' area is just another
+// address. A draw takes a slice only when all it may write is sure to fit: a direct draw's workgroups, each starting at most
+// its threads' mesh workgroups, each writing at most max_primitives * corners records (the gate's own sum). Any other one, or
+// one whose stages read an image or write memory, is drawn alone as before. RX_VK_FALLBACK_OVERLAP=0: every one alone; 2 .. 16
+void draw_again(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d);
+constexpr uint32_t kBatchMost = 16, kBatchTaskGroups = 64;   // (a slot's payload: for so many task workgroups)
+uint32_t fallback_batch_size() {
+    static const uint32_t n = [] {
+        const int asked = getenv("RX_VK_FALLBACK_OVERLAP") ? atoi(getenv("RX_VK_FALLBACK_OVERLAP")) : 8;
+        const bool able = !dev.mesh_shader && dev.mesh_fallback;   // (where some mesh draws are native, one could overtake a batch)
+        const uint32_t v = able && asked >= 2 ? std::min((uint32_t)asked, kBatchMost) : 0;
+        if (able) logf("vk: the mesh fallback's draws in batches of up to %u, their compute side by side (FBATCH1, RX_VK_FALLBACK_OVERLAP)", v);
+        return v;
+    }();
+    return n;
+}
+/// A slice's words, its header included: 16-byte aligned as the whole area is
+uint32_t fallback_slice_words() {
+    const uint64_t all = (uint64_t)Shader::Backend::SPIRV::MESH_FALLBACK_HEADER_WORDS + Shader::Backend::SPIRV::MESH_FALLBACK_RECORD_WORDS;
+    return (uint32_t)(all / std::max(1u, fallback_batch_size())) & ~63u;
+}
+struct FallbackCompute {   // (a waiting draw's compute: what fallback_record would have recorded)
+    const Program* p = nullptr;
+    VkPipeline task = VK_NULL_HANDLE, mesh = VK_NULL_HANDLE;
+    uint32_t groups = 0;
+    uint8_t push[kPushSize]{};
+    std::vector<VkWriteDescriptorSet> writes;
+    std::vector<VkDescriptorBufferInfo> bufs;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+};
+struct FallbackPending {
+    NvnState s;
+    DrawArgs d;
+    VkBuffer records = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    uint64_t records_address = 0, payload_address = 0;
+    FallbackCompute c;
+};
+struct FallbackBatch {
+    std::vector<std::unique_ptr<FallbackPending>> slot;   // (kept for the thread's life: a state is large)
+    uint32_t n = 0;
+    bool allowed = false, flushing = false, alone = false;
+    uint64_t frame = 0, rest_until = 0;
+    uint32_t frame_batches = 0, frame_draws = 0;
+    FallbackBuffers payload[kBatchMost];   // (a payload a slot past the first; the records are the first's)
+};
+TLS_OBJECT(fallback_batch, FallbackBatch)
+thread_local VkBuffer fallback_batch_records = VK_NULL_HANDLE;   // (set while a batched draw is drawn)
+std::atomic<int64_t> st_fb_batched{0}, st_fb_batches{0}, st_fb_indirect{0}, st_fb_unfit{0};
+std::atomic<int64_t> st_fb_ended[64]{};   // (FBATCH2: by the op that ended it)
+enum FbRefused { FR_FULL, FR_BUFFERS, FR_PIPELINES, FR_PAYLOAD, FR_RECORDS, FR_DESCRIPTORS, FR_N };
+std::atomic<int64_t> st_fb_refused[FR_N]{};
+
+bool fallback_batchable(const Program& p, const DrawArgs& d) {
+    if (d.indirect || d.count_addr || dw().prog != &p || d.groups[0] <= 0 || d.groups[1] != 1 || d.groups[2] != 1) return false;
+    const uint64_t groups = (uint64_t)d.groups[0];
+    if (p.fallback_task && groups > kBatchTaskGroups) return false;
+    const uint64_t workgroups = p.fallback_task ? groups * std::max(1u, p.fallback_task_threads) : groups;
+    if (workgroups > Shader::Backend::SPIRV::MESH_FALLBACK_CAPACITY) return false;
+    if (workgroups * p.fallback_vertices_per_workgroup * p.fallback_record_words + Shader::Backend::SPIRV::MESH_FALLBACK_HEADER_WORDS >
+        fallback_slice_words())
+        return false;
+    for (const Stage& st : p.stages)   // (an image could be in another layout by the batch's end)
+        if (st.vk_stage == VK_SHADER_STAGE_COMPUTE_BIT &&
+            (!st.info.texture_descriptors.empty() || !st.info.image_descriptors.empty() || !st.info.texture_buffer_descriptors.empty() ||
+             !st.info.image_buffer_descriptors.empty()))
+            return false;
+    return !writes_memory(p);
+}
+/// Slot k's payload beside the first's records
+bool fallback_slot_payload(const Program& p, uint32_t k, uint64_t& address) {
+    if (!p.fallback_task) return address = 0, true;
+    FallbackBuffers& f = fallback_batch().payload[k];
+    const uint64_t need = (uint64_t)Shader::Backend::SPIRV::MESH_FALLBACK_CAPACITY * 4 +
+                          (uint64_t)kBatchTaskGroups * std::max(1u, p.fallback_payload_words) * 4;
+    if (f.payload_bytes < need) {
+        // (an outgrown one stays, as fallback_buffers_of's do: a recording before may still read it. Half as much again: few)
+        FallbackBuffers made;
+        void* mapped = nullptr;
+        const uint64_t bytes = (need + need / 2 + 0xffff) & ~0xffffull;
+        if (!create_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                           false, made.payload, made.payload_mem, &mapped))
+            return false;
+        made.payload_address = fallback_buffer_address(made.payload), made.payload_bytes = bytes;
+        if (!made.payload_address) {
+            destroy_buffer(made.payload, made.payload_mem);
+            return false;
+        }
+        f = made;
+    }
+    address = f.payload_address;
+    return true;
+}
+/// The draw's descriptors as draw() built them, kept for the batch's end: pushed ones copied, else a set of the recording's pool
+bool fallback_keep_descriptors(FallbackCompute& c, const Program& p) {
+    DescWriter& wr = dw();
+    c.writes.clear(), c.bufs.clear(), c.set = VK_NULL_HANDLE;
+    if (wr.writes.empty()) return true;
+    for (const VkWriteDescriptorSet& w : wr.writes)
+        if (w.pNext) return false;
+    if (!p.push) {
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = desc_pool_keep() ? (cur->extra_used ? cur->extra[cur->extra_used - 1] : cur->pool)
+                                             : (cur->extra.empty() ? cur->pool : cur->extra.back());
+        ai.descriptorSetCount = 1, ai.pSetLayouts = &p.set_layout;
+        if (!ai.descriptorPool || vkAllocateDescriptorSets(dev.device, &ai, &c.set) != VK_SUCCESS) {
+            c.set = VK_NULL_HANDLE;   // (the pool is full: this draw alone, whose bind_descriptors takes another)
+            return false;
+        }
+        cur->pool_sets++;
+        for (VkWriteDescriptorSet w : wr.writes) {
+            if (!w.pBufferInfo) continue;   // (only the buffers, as below)
+            w.dstSet = c.set;
+            vkUpdateDescriptorSets(dev.device, 1, &w, 0, nullptr);
+            if (w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) cur->pool_descs[0] += w.descriptorCount;
+            else if (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) cur->pool_descs[1] += w.descriptorCount;
+        }
+        return true;
+    }
+    // (only the buffers: its compute stages read no image (fallback_batchable), and the fragment stage's are bound at the draw)
+    size_t n = 0;
+    for (const VkWriteDescriptorSet& w : wr.writes)
+        if (w.pBufferInfo) n += w.descriptorCount;
+    c.bufs.reserve(n);
+    for (const VkWriteDescriptorSet& w : wr.writes) {
+        if (!w.pBufferInfo) continue;
+        VkWriteDescriptorSet k = w;
+        k.pBufferInfo = c.bufs.data() + c.bufs.size();   // (reserved: it does not move)
+        c.bufs.insert(c.bufs.end(), w.pBufferInfo, w.pBufferInfo + w.descriptorCount);
+        c.writes.push_back(k);
+    }
+    return true;
+}
+void fallback_compute_push(const Program& p, uint32_t first_task, uint64_t records, uint64_t payload, uint8_t* data) {
+    namespace sp = Shader::Backend::SPIRV;   // (what push_constants gives fallback_record's stages)
+    std::memset(data, 0, kPushSize);
+    const float one = 1.0f;
+    const uint64_t none = 0;
+    static const uint64_t pages = memory_guest_pages();
+    std::memcpy(data + sp::RESCALING_LAYOUT_DOWN_FACTOR_OFFSET, &one, 4);
+    std::memcpy(data + sp::GUEST_PAGES_PUSH_OFFSET, &pages, 8);
+    if (p.fallback_task) std::memcpy(data + sp::MESH_FIRST_PUSH_OFFSET, &first_task, sizeof first_task);
+    std::memcpy(data + sp::MESH_FALLBACK_PAYLOAD_PUSH_OFFSET, &payload, 8);
+    std::memcpy(data + sp::MESH_FALLBACK_RECORDS_PUSH_OFFSET, &records, 8);
+    std::memcpy(data + sp::MESH_FALLBACK_INDIRECT_INPUT_PUSH_OFFSET, &none, 8);
+}
+enum BatchTake { kNot, kTaken, kRedone };
+/// draw()'s mesh fallback draw at its compute: kTaken: it waits; kRedone: the batch was drawn first and then this draw, alone;
+/// kNot: nothing waits and it is drawn as ever
+BatchTake fallback_batch_take(VkCommandBuffer cmd, NvnState& s, Program& p, const DrawArgs& d) {
+    FallbackBatch& b = fallback_batch();
+    if (b.flushing || b.alone || !b.allowed || fallback_batch_size() < 2 || dump_on()) return kNot;
+    // (FBATCH2) a draw that waits is prepared twice: where the last frame's batches were of hardly more than one, none waits for a
+    // second, then they are tried again
+    if (const uint64_t frame = texture_frame_no(); frame != b.frame) {
+        if (b.frame_batches >= 8 && b.frame_draws * 2 < b.frame_batches * 3) b.rest_until = frame + 30;
+        b.frame = frame, b.frame_batches = b.frame_draws = 0;
+    }
+    if (b.frame < b.rest_until && !b.n) return kNot;
+    const auto keep = [&] {
+        if (!fallback_batchable(p, d)) {
+            (d.indirect || d.count_addr ? st_fb_indirect : st_fb_unfit).fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        FallbackBuffers* f = nullptr;
+        const auto refused = [](FbRefused r) { return st_fb_refused[r].fetch_add(1, std::memory_order_relaxed), false; };
+        if (b.n >= fallback_batch_size()) return refused(FR_FULL);
+        if (!fallback_buffers_of(p, f)) return refused(FR_BUFFERS);
+        if (!fallback_pipelines_ready(p)) return refused(FR_PIPELINES);
+        while (b.slot.size() <= b.n) b.slot.push_back(std::make_unique<FallbackPending>());
+        FallbackPending& e = *b.slot[b.n];
+        size_t first = p.stages.size(), second = p.stages.size();
+        for (size_t i = 0; i < p.stages.size(); i++)
+            if (p.stages[i].vk_stage == VK_SHADER_STAGE_COMPUTE_BIT) (first == p.stages.size() ? first : second) = i;
+        const auto pipe = [&](size_t i) { return i < p.fallback_compute.size() ? p.fallback_compute[i] : VK_NULL_HANDLE; };
+        e.c.task = p.fallback_task ? pipe(first) : VK_NULL_HANDLE, e.c.mesh = pipe(p.fallback_task ? second : first);
+        if (!e.c.mesh || (p.fallback_task && !e.c.task)) return false;
+        e.payload_address = f->payload_address;
+        if (b.n && !fallback_slot_payload(p, b.n, e.payload_address)) return refused(FR_PAYLOAD);
+        // (the same records for the whole batch: fallback_buffers_of may have grown only the payload since the first)
+        if (b.n && f->records != b.slot[0]->records) return refused(FR_RECORDS);
+        if (!fallback_keep_descriptors(e.c, p)) return refused(FR_DESCRIPTORS);
+        e.s = s, e.d = d;
+        e.records = f->records, e.offset = (VkDeviceSize)b.n * fallback_slice_words() * 4;
+        e.records_address = f->records_address + e.offset;
+        e.c.p = &p, e.c.groups = (uint32_t)d.groups[0];
+        fallback_compute_push(p, d.first_task, e.records_address, e.payload_address, e.c.push);
+        b.n++;
+        return true;
+    };
+    if (keep()) return kTaken;
+    if (!b.n) return kNot;
+    fallback_batch_flush(cmd);
+    b.alone = true;
+    draw_again(cmd, s, d);
+    b.alone = false;
+    return kRedone;
+}
+} // namespace
+
+void fallback_batch_ended_by(uint32_t op) { st_fb_ended[std::min<uint32_t>(op, 63)].fetch_add(1, std::memory_order_relaxed); }
+void fallback_batch_allow(bool on) { fallback_batch().allowed = on; }
+bool fallback_batch_pending() { return fallback_batch().n != 0; }
+bool fallback_batch_room() { return fallback_batch().n < fallback_batch_size(); }
+void fallback_batch_flush(VkCommandBuffer cmd) {
+    FallbackBatch& b = fallback_batch();
+    if (!b.n || b.flushing) return;
+    namespace sp = Shader::Backend::SPIRV;
+    const uint32_t n = b.n;
+    b.flushing = true;
+    end_pass(cmd);
+    {
+        GprofSpan span(cmd, "fallback batch");
+        span.items = (int)n;
+        const auto wait = [&](VkPipelineStageFlags2 from, VkAccessFlags2 wrote, VkPipelineStageFlags2 to, VkAccessFlags2 uses) {
+            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            mb.srcStageMask = from, mb.srcAccessMask = wrote, mb.dstStageMask = to, mb.dstAccessMask = uses;
+            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.memoryBarrierCount = 1, di.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cmd, &di);
+        };
+        constexpr VkPipelineStageFlags2 kComp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kInd = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                                        kVert = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, kXfer = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        constexpr VkAccessFlags2 kRead = VK_ACCESS_2_SHADER_READ_BIT, kWrite = VK_ACCESS_2_SHADER_WRITE_BIT,
+                                 kArgs = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+        // (as fallback_record orders one draw's; the slices' last draws have read them)
+        wait(kInd | kVert | kComp, kArgs | kRead | kWrite, kXfer | kComp, VK_ACCESS_2_TRANSFER_WRITE_BIT | kRead | kWrite);
+        static constexpr uint32_t head[8] = {0, 1, 0, 0, 0, 0, 1, 1};
+        static_assert(sp::MESH_FALLBACK_DISPATCH_WORD == 5 && sp::MESH_FALLBACK_HEADER_WORDS == 8);
+        bool tasks = false;
+        for (uint32_t i = 0; i < n; i++) {
+            const FallbackPending& e = *b.slot[i];
+            vkCmdUpdateBuffer(cmd, e.records, e.offset, sizeof head, head);
+            tasks |= e.c.task != VK_NULL_HANDLE;
+            checkpoint(cmd, *e.c.p, 'c');
+            frame_overlap_op(true);
+        }
+        wait(kXfer, VK_ACCESS_2_TRANSFER_WRITE_BIT, kComp | kInd, kRead | kWrite | kArgs);
+        const auto stage = [&](const FallbackPending& e, bool mesh) {
+            const FallbackCompute& c = e.c;
+            const VkPipeline pl = mesh ? c.mesh : c.task;
+            if (!pl) return;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl);
+            if (c.set) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.p->layout, 0, 1, &c.set, 0, nullptr);
+            else if (!c.writes.empty())
+                vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.p->layout, 0, (uint32_t)c.writes.size(), c.writes.data());
+            if (c.p->uses_push) vkCmdPushConstants(cmd, c.p->layout, c.p->push_stages, 0, kPushSize, c.push);
+            if (mesh && c.task) vkCmdDispatchIndirect(cmd, e.records, e.offset + (VkDeviceSize)sp::MESH_FALLBACK_DISPATCH_WORD * 4);
+            else vkCmdDispatch(cmd, c.groups, 1, 1);
+        };
+        if (tasks) {
+            for (uint32_t i = 0; i < n; i++) stage(*b.slot[i], false);
+            wait(kComp, kWrite, kInd | kComp, kArgs | kRead | kWrite);
+        }
+        for (uint32_t i = 0; i < n; i++) stage(*b.slot[i], true);
+        wait(kComp, kWrite, kInd | kVert, kArgs | kRead);
+        push_constants_disturbed();
+        descriptors_disturbed();
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        FallbackPending& e = *b.slot[i];
+        fallback_batch_records = e.records, fallback_draw_offset = e.offset;
+        fallback_records_address = e.records_address, fallback_payload_address = e.payload_address, fallback_indirect_input = 0;
+        draw(cmd, e.s, e.d);
+    }
+    fallback_batch_records = VK_NULL_HANDLE, fallback_draw_offset = 0;
+    b.n = 0, b.flushing = false;
+    b.frame_batches++, b.frame_draws += n;
+    st_fb_batched.fetch_add(n, std::memory_order_relaxed), st_fb_batches.fetch_add(1, std::memory_order_relaxed);
+    static thread_local uint64_t told = 0;
+    if (const uint64_t frame = texture_frame_no(); frame >= told + 600) {
+        told = frame;
+        logf("vk: the mesh fallback's draws: %lld in %lld batches so far; alone: %lld indirect, %lld that may not fit or read an image "
+             "or write memory (FBATCH1)", (long long)st_fb_batched.load(), (long long)st_fb_batches.load(),
+             (long long)st_fb_indirect.load(), (long long)st_fb_unfit.load());
+        char line[400];
+        int at = 0;
+        for (int k = 0; k < 6; k++) {   // (the ops that end most of them, rx_nvn.h's numbers; since the last line)
+            int best = -1;
+            int64_t most = 0;
+            for (int i = 0; i < 64; i++)
+                if (const int64_t v = st_fb_ended[i].load(std::memory_order_relaxed); v > most) most = v, best = i;
+            if (best < 0) break;
+            at += snprintf(line + at, sizeof line - at, " op %d %lld", best, (long long)most);
+            st_fb_ended[best].store(0, std::memory_order_relaxed);
+        }
+        for (auto& v : st_fb_ended) v.store(0, std::memory_order_relaxed);
+        int64_t r[FR_N];
+        for (int i = 0; i < FR_N; i++) r[i] = st_fb_refused[i].exchange(0, std::memory_order_relaxed);
+        logf("vk: the mesh fallback's batches ended by:%s; refused: full %lld, buffers %lld, pipelines %lld, payload %lld, records %lld, "
+             "descriptors %lld (FBATCH2)", at ? line : " none", (long long)r[0], (long long)r[1], (long long)r[2], (long long)r[3],
+             (long long)r[4], (long long)r[5]);
+    }
+}
+namespace {
+void draw_again(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) { draw(cmd, s, d); }
 } // namespace
 
 void bind_index(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
@@ -10438,6 +11129,325 @@ void order_watch_note(uint64_t key) {
         order_cur.b_first = seq, order_cur.b_val = rec_value;
     }
 }
+// ---- (2026-12-16, VSTAND1) A variant's stand-in ----
+// Every program play still translates has its shaders in the shipped list, under other textures' types (test.log, 2026-12-16: 137
+// of 137 in the logs since December; a material whose texture is a 2D array where the list's was a plain 2D one): 36 ms or more of
+// translation on the replay thread, then its pipeline, one 70-240 ms frame each ("slow pwait ... (cp, stolen)"). The variants of
+// one key are the same shaders: what differs is the size query of a texture whose type they were told. So until the new variant
+// and its pipeline are there (a few frames, on the workers), the draw takes a ready one of the same key, if each texture bound now
+// is one its views can be made of (2D and 2D array for each other, the same integer-ness; anything else waits as before).
+// Full-screen passes never. RX_VK_VARIANT_STANDIN=0: off; =2: only while the new variant's pipeline builds (its translation is
+// waited for, so it reads the uniform memory exactly as this draw has it)
+static int variant_standin_mode() {
+    static const int v = getenv("RX_VK_VARIANT_STANDIN") ? atoi(getenv("RX_VK_VARIANT_STANDIN")) : 1;
+    return v;
+}
+struct StandinYoung {   // (a program this thread met while it was being translated)
+    const Program* p;
+    uint64_t since;
+};
+static thread_local std::vector<StandinYoung> standin_young;
+static std::atomic<int64_t> st_standin_draws{0}, st_standin_none{0};
+/// Whether the textures bound now can be read through the variant q; why: the first slot that cannot
+static bool standin_fits(const NvnState& s, const Program& q, char* why, size_t why_n) {
+    using T = Shader::TextureType;
+    for (const Program::Answer& a : q.answers) {
+        if (a.stage >= q.stages.size()) return false;
+        const Stage& st = q.stages[a.stage];
+        uint32_t h = 0;
+        bool fixed = false;
+        if (a.image) {
+            if (a.desc >= st.info.image_descriptors.size()) return false;
+            h = handle_of(s, st, st.info.image_descriptors[a.desc], 0);
+        } else {
+            if (a.desc >= st.info.texture_descriptors.size()) return false;
+            const auto& d = st.info.texture_descriptors[a.desc];
+            h = handle_of(s, st, d, 0), fixed = d.type_fixed;
+        }
+        if (!h) continue;   // (an unbound slot takes any: still_valid)
+        nvn_tex t;
+        nvn_view v;
+        bool has_view = false;
+        bool is_int = false;
+        if (texture_of((int)(h & 0xFFFFF), &t, &v, &has_view)) {
+            switch (vk_format(has_view && v.set_format ? v.format : t.d.format).format) {
+            case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+            case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
+            case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16A16_UINT:
+            case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_UINT:
+            case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT:
+            case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_S8_UINT: is_int = true; break;
+            default: break;
+            }
+        }
+        const T now = handle_texture_type(h), had = (T)(a.type & 0x7f);
+        const auto flat = [](T x) { return x == T::Color2D || x == T::ColorArray2D; };
+        const bool dims = a.image || now == had || (flat(now) && flat(had)) ||
+                          (fixed && now != T::Color2DRect && now != T::Buffer && had != T::Color2DRect && had != T::Buffer);
+        if (dims && is_int == ((a.type & 0x80) != 0)) continue;
+        if (why) snprintf(why, why_n, "stage %u %s %u: type %u%s bound, %u%s in the variant", a.stage, a.image ? "image" : "texture",
+                          a.desc, (unsigned)now, is_int ? " integer" : "", (unsigned)had, a.type & 0x80 ? " integer" : "");
+        return false;
+    }
+    return true;
+}
+/// A ready variant of p's key to draw with in its place now; nullptr: none fits
+static const Program* standin_for(const NvnState& s, const Program& p) {
+    char why[160] = "no other variant ready";
+    const Program* best = nullptr;
+    {
+        std::lock_guard lk(shader_mu);
+        const auto it = programs.find(p.key);
+        if (it != programs.end())
+            for (const auto& q : it->second) {
+                if (q.get() == &p || !q->ready.load(std::memory_order_acquire) || q->failed || q->stages.empty()) continue;
+                if (q->mesh != p.mesh || q->fallback != p.fallback || q->scene_tonemap != p.scene_tonemap) continue;
+                if (standin_fits(s, *q, why, sizeof why)) {
+                    best = q.get();
+                    break;
+                }
+            }
+    }
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 64) {
+        if (best)
+            logf("vk: program %016llx: variant %016llx drawn until its new one is made (VSTAND1; RX_VK_VARIANT_STANDIN=0: waits)",
+                 (unsigned long long)p.key, (unsigned long long)best->variant);
+        else logf("vk: program %016llx: no variant to draw with until its new one is made: %s (VSTAND1)", (unsigned long long)p.key, why);
+    }
+    if (!best) st_standin_none.fetch_add(1, std::memory_order_relaxed);
+    return best;
+}
+/// The program this draw takes: cp, or its stand-in while cp or its pipeline for this state is not made yet
+static const Program* variant_standin(const Program* cp, const NvnState& s, const DrawArgs& d, const Targets& at,
+                                      VkPrimitiveTopology topo, const uint8_t types[8]) {
+    constexpr uint64_t kYoungFrames = 1800;   // (other passes and states of a new program follow its first draw by some frames)
+    const bool ready = cp->ready.load(std::memory_order_acquire);
+    if (ready && standin_young.empty()) [[likely]] return cp;
+    const int mode = variant_standin_mode();
+    if (!mode) return cp;
+    const uint64_t frame = texture_frame_no();
+    const auto it = std::find_if(standin_young.begin(), standin_young.end(), [&](const StandinYoung& y) { return y.p == cp; });
+    if (ready) {
+        if (it == standin_young.end()) {
+            if (frame - standin_young.front().since > kYoungFrames) standin_young.erase(standin_young.begin());
+            return cp;
+        }
+        if (cp->failed || frame - it->since > kYoungFrames) {
+            standin_young.erase(it);
+            return cp;
+        }
+    } else if (it == standin_young.end()) {
+        if (standin_young.size() >= 256) standin_young.erase(standin_young.begin());
+        standin_young.push_back({cp, frame});
+    }
+    if (!d.mesh && !d.indirect && d.count > 0 && d.count <= 6 && at.n >= 1 && at.width >= 640 && at.height >= 360) return cp;
+    if (!ready) {
+        if (mode == 2) return cp;
+        const Program* q = standin_for(s, *cp);
+        if (!q) return cp;
+        jobs_hurry(cp->ready);
+        st_standin_draws.fetch_add(1, std::memory_order_relaxed);
+        return q;
+    }
+    Program& p = const_cast<Program&>(*cp);
+    if (!p.layout) {
+        ParLock lk;
+        ensure_layout(p);
+    }
+    PipeEntry* pe = graphics_pipeline(p, s, at, pipeline_topology(p, topo), types);   // (queued here when it is new)
+    if (!pe || pe->ready.load(std::memory_order_acquire)) return cp;
+    const Program* q = standin_for(s, *cp);
+    if (!q) return cp;
+    jobs_hurry(pe->ready);
+    st_standin_draws.fetch_add(1, std::memory_order_relaxed);
+    return q;
+}
+void variant_standin_report() {
+    static int64_t had = 0;
+    const int64_t n = st_standin_draws.load(std::memory_order_relaxed);
+    if (n == had) return;
+    logf("vk: variants' stand-ins: %lld draws taken by another variant of their shaders while the new one was made, %lld had none that "
+         "fits (VSTAND1, RX_VK_VARIANT_STANDIN)", (long long)(n - had), (long long)st_standin_none.load(std::memory_order_relaxed));
+    had = n;
+}
+// (2026-12-16, PWAIT1) The draws that waited for their pipeline whatever it took, by why, and how many had had it before and lost it
+// to make room (PR1): test6.log: about a quarter of the late frames' lost time was such waits, 1-3 ms a pipeline, up to 60 in a frame
+static void pipe_wait_note(const char* why, bool again) {
+    static std::mutex mu;
+    static std::map<std::string, std::pair<int, int>> n;
+    static int all = 0;
+    std::lock_guard lk(mu);
+    auto& e = n[why];
+    e.first++, e.second += again;
+    if (++all % 100) return;
+    std::string line;
+    for (const auto& [k, v] : n) line += " " + k + " " + std::to_string(v.first) + " (" + std::to_string(v.second) + " made before);";
+    logf("vk: draws that waited for their pipeline, by why:%s of %d (PWAIT1)", line.c_str(), all);
+}
+// ---- (2026-12-16, RPT1) RX_VK_REPEAT_COUNT=1 (off unless set): how many draws repeat from frame to frame ----
+// Changes nothing drawn. Five frames in a row out of every 300, each draw's inputs are hashed (nothing is read back, no
+// memory of the game's read); the fifth frame is then compared with the four before it, on a worker. It answers whether draws
+// recorded once could be used again: "same commands" needs nothing new, "uniform addresses aside" a new uniform binding only
+namespace {
+enum RepeatKey { RP_MESH, RP_STATE, RP_TEX, RP_BUF, RP_NOUB, RP_ALL, RP_N };
+struct RepeatFrame {
+    std::vector<uint64_t> k[RP_N];
+    uint32_t copied = 0, indirect = 0;
+};
+struct RepeatCount {
+    uint64_t frame = ~0ull;
+    int at = -1;   // (the sampled frame being filled, -1: none)
+    std::vector<RepeatFrame> f;
+};
+TLS_OBJECT(repeat_count, RepeatCount)
+inline uint64_t rp_mix(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    h *= 0xff51afd7ed558ccdull;
+    return h ^ (h >> 33);
+}
+void repeat_report(std::vector<RepeatFrame> f, uint64_t frame) {
+    const RepeatFrame& now = f[4];
+    const size_t n = now.k[0].size();
+    if (n < 100) return;   // (a menu, a fade)
+    std::vector<uint64_t> had[4][RP_N];
+    std::vector<uint64_t> pairs[4][2];   // (a draw with the one before it: whole runs, not draws found here and there)
+    const auto pair_up = [](const std::vector<uint64_t>& v) {
+        std::vector<uint64_t> o(v.size());
+        for (size_t i = 0; i < v.size(); i++) o[i] = rp_mix(i ? v[i - 1] : 0, v[i]);
+        return o;
+    };
+    for (int b = 0; b < 4; b++) {
+        const RepeatFrame& was = f[3 - b];
+        for (int j = 0; j < RP_N; j++) had[b][j] = was.k[j], std::sort(had[b][j].begin(), had[b][j].end());
+        for (int w = 0; w < 2; w++) pairs[b][w] = pair_up(was.k[w ? RP_ALL : RP_NOUB]), std::sort(pairs[b][w].begin(), pairs[b][w].end());
+    }
+    const auto in = [](const std::vector<uint64_t>& v, uint64_t x) { return std::binary_search(v.begin(), v.end(), x); };
+    const auto pc = [&](size_t c) { return 100.0 * (double)c / (double)n; };
+    double by[4][RP_N], any[RP_N], run[4][2];
+    for (int j = 0; j < RP_N; j++) {
+        size_t a = 0, c[4]{};
+        for (size_t i = 0; i < n; i++) {
+            bool hit = false;
+            for (int b = 0; b < 4; b++)
+                if (in(had[b][j], now.k[j][i])) c[b]++, hit = true;
+            a += hit;
+        }
+        for (int b = 0; b < 4; b++) by[b][j] = pc(c[b]);
+        any[j] = pc(a);
+    }
+    for (int w = 0; w < 2; w++) {
+        const std::vector<uint64_t> mine = pair_up(now.k[w ? RP_ALL : RP_NOUB]);
+        for (int b = 0; b < 4; b++) {
+            size_t in_runs = 0, len = 0;
+            for (size_t i = 0; i <= n; i++) {
+                if (i < n && in(pairs[b][w], mine[i])) { len++; continue; }
+                if (len >= 8) in_runs += len;
+                len = 0;
+            }
+            run[b][w] = pc(in_runs);
+        }
+    }
+    logf("vk: repeat draws (RPT1): frame %llu, %zu draws (%u indirect, %u with a uniform block copied for the draw). Found in one of the "
+         "4 frames before: the same mesh and program %.0f%%; that and the same state %.0f%%, textures %.0f%%, storage buffers %.0f%%; "
+         "all but the uniform addresses %.0f%%; the same commands %.0f%%",
+         (unsigned long long)frame, n, now.indirect, now.copied, any[RP_MESH], any[RP_STATE], any[RP_TEX], any[RP_BUF], any[RP_NOUB], any[RP_ALL]);
+    logf("vk: repeat draws (RPT1): 1 / 2 / 3 / 4 frames back: same mesh %.0f/%.0f/%.0f/%.0f%%, all but the uniform addresses "
+         "%.0f/%.0f/%.0f/%.0f%% (in runs of 8 and more %.0f/%.0f/%.0f/%.0f%%), the same commands %.0f/%.0f/%.0f/%.0f%% (in runs %.0f/%.0f/%.0f/%.0f%%)",
+         by[0][RP_MESH], by[1][RP_MESH], by[2][RP_MESH], by[3][RP_MESH], by[0][RP_NOUB], by[1][RP_NOUB], by[2][RP_NOUB], by[3][RP_NOUB],
+         run[0][0], run[1][0], run[2][0], run[3][0], by[0][RP_ALL], by[1][RP_ALL], by[2][RP_ALL], by[3][RP_ALL], run[0][1], run[1][1],
+         run[2][1], run[3][1]);
+}
+[[gnu::noinline]] void repeat_note(const NvnState& s, const Program& p, const DrawArgs& d, const Targets& at, VkPipeline pl) {
+    RepeatCount& rc = repeat_count();
+    const uint64_t frame = texture_frame_no();
+    if (frame != rc.frame) {
+        rc.frame = frame;
+        const int was = rc.at;
+        rc.at = frame % 300 < 5 ? (int)(frame % 300) : -1;
+        if (was == 4 && rc.f.size() == 5) {   // (the fifth frame is whole)
+            auto job = std::make_shared<std::vector<RepeatFrame>>(std::move(rc.f));
+            jobs_push([job, frame] { repeat_report(std::move(*job), frame - 1); });
+            rc.f.clear();
+        }
+        if (rc.at == 0) rc.f.clear();
+        if (rc.at >= 0) {
+            if ((int)rc.f.size() != rc.at) rc.at = -1, rc.f.clear();   // (a frame without draws between: not this time)
+            else {
+                rc.f.emplace_back();
+                for (auto& v : rc.f.back().k) v.reserve(4096);
+            }
+        }
+    }
+    if (rc.at < 0) return;
+    RepeatFrame& f = rc.f.back();
+    uint64_t mesh = rp_mix(p.key, p.variant);
+    for (const uint64_t v : {(uint64_t)(uint32_t)d.prim << 32 | (uint32_t)d.count, (uint64_t)(uint32_t)d.first << 32 | (uint32_t)d.base_vertex,
+                             (uint64_t)(uint32_t)d.base_instance << 32 | (uint32_t)d.instances, (uint64_t)d.ibuf, d.indirect, d.count_addr,
+                             (uint64_t)(uint32_t)d.max << 32 | (uint32_t)d.stride, (uint64_t)(uint32_t)d.groups[0] << 32 | d.first_task,
+                             (uint64_t)d.mesh << 8 | (uint64_t)d.indexed << 4 | (uint64_t)(uint32_t)d.itype})
+        mesh = rp_mix(mesh, v);
+    if (!d.mesh)
+        for (int i = 0; i < std::clamp(s.nvattr, 0, 16); i++) {
+            const nvn_va_st a = *reinterpret_cast<const nvn_va_st*>(&s.vattr[i]);
+            mesh = rp_mix(mesh, s.vattr[i]);
+            mesh = rp_mix(rp_mix(mesh, (uint64_t)s.vbuf[a.stream & 15].address), (uint64_t)s.vbuf[a.stream & 15].size);
+        }
+    uint64_t state = rp_mix((uint64_t)(uintptr_t)pl, (uint64_t)(uintptr_t)at.depth_view);
+    for (int i = 0; i < at.n; i++) state = rp_mix(state, (uint64_t)(uintptr_t)at.color_view[i]);
+    const auto words = [&](const void* from, size_t bytes) {
+        for (size_t i = 0; i + 4 <= bytes; i += 4) {
+            uint32_t w;
+            std::memcpy(&w, (const uint8_t*)from + i, 4);
+            state = rp_mix(state, w);
+        }
+    };
+    words(s.viewport[0], sizeof s.viewport[0]), words(s.scissor, sizeof s.scissor), words(&s.depth_near, 4), words(&s.depth_far, 4);
+    words(s.stencil_ref, sizeof s.stencil_ref), words(s.stencil_mask, sizeof s.stencil_mask), words(s.stencil_value_mask, sizeof s.stencil_value_mask);
+    words(s.poly_offset, sizeof s.poly_offset), words(s.blend_color, sizeof s.blend_color), words(&s.chmask, sizeof s.chmask);
+    // (what its descriptors resolved to. A draw that kept the set before has the hashes of it: none was built since)
+    static thread_local uint64_t tex = 0, buf = 0, ubo = 0;
+    static thread_local bool copied = false;
+    if (const DescWriter& wr = dw(); wr.prog == &p) {
+        tex = buf = ubo = 0, copied = false;
+        for (const VkDescriptorImageInfo& i : wr.imgs)
+            tex = rp_mix(rp_mix(tex, (uint64_t)(uintptr_t)i.imageView), (uint64_t)(uintptr_t)i.sampler);
+        for (const VkBufferView v : wr.views) tex = rp_mix(tex, (uint64_t)(uintptr_t)v);
+        size_t w = 0;
+        for (const Stage& st : p.stages) {   // (build_descriptors' order: a stage's uniform buffers, then the rest of its own)
+            for (const auto& c : st.info.constant_buffer_descriptors) {
+                while (w < wr.writes.size() && wr.writes[w].descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) w++;
+                if (w >= wr.writes.size()) break;
+                const VkWriteDescriptorSet& u = wr.writes[w++];
+                for (uint32_t k = 0; k < std::min<uint32_t>(c.count, u.descriptorCount); k++) {
+                    if (c.index + k < 3) continue;   // (the driver's banks and the program's constants: made from what is hashed here)
+                    const VkDescriptorBufferInfo& b = u.pBufferInfo[k];
+                    if (b.buffer == cur->stream) copied = true;
+                    ubo = rp_mix(rp_mix(ubo, (uint64_t)(uintptr_t)b.buffer), b.offset ^ (uint64_t)b.range << 40);
+                }
+            }
+        }
+        for (const VkWriteDescriptorSet& b : wr.writes)
+            if (b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && b.pBufferInfo)
+                for (uint32_t k = 0; k < b.descriptorCount; k++)
+                    buf = rp_mix(rp_mix(buf, (uint64_t)(uintptr_t)b.pBufferInfo[k].buffer), b.pBufferInfo[k].offset ^ (uint64_t)b.pBufferInfo[k].range << 40);
+    }
+    f.copied += copied, f.indirect += d.indirect != 0;
+    const uint64_t no_ub = rp_mix(rp_mix(rp_mix(mesh, state), tex), buf);
+    f.k[RP_MESH].push_back(mesh), f.k[RP_STATE].push_back(rp_mix(mesh, state));
+    f.k[RP_TEX].push_back(rp_mix(mesh, tex)), f.k[RP_BUF].push_back(rp_mix(mesh, buf));
+    f.k[RP_NOUB].push_back(no_ub), f.k[RP_ALL].push_back(rp_mix(no_ub, ubo));
+}
+bool repeat_count_on() {
+    static const bool on = [] {
+        const bool v = env_on("RX_VK_REPEAT_COUNT");
+        if (v) logf("vk: repeat draws (RPT1, RX_VK_REPEAT_COUNT=1): 5 frames of every 300 compared, draw by draw; nothing drawn changes");
+        return v;
+    }();
+    return on;
+}
+} // namespace
+
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     const int lean_mode = draw_overhead_lean_mode;
     Pass& ps = pass();   // (once: the accessor is a call and a thread-local read at each use. The same object for the thread's life: draw_begin_recording resets it in place)
@@ -10526,9 +11536,17 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     ProgramUse use(s.prog, s.has_prog, false);   // (the program's first draw, for the census: vk_programs.h)
     {
         PROF_HOT(PROF_PROGRAM);
-        ParLock lk(d.mesh);   // (graphics programs: each thread's picks, program_pick's own lock)
-        cp = program_for(s, d.mesh ? ProgramKind::Mesh : ProgramKind::Graphics, types);
+        // (DREUSE1: the draw after the last one, when all it was picked by is as it was. Not while the bindings are the last draw's: its
+        // descriptors stand then, and program_for has its answer at hand)
+        cp = cb.desc.valid && cb.desc.bind == s.bind_gen ? dreuse::no_guess(d.mesh, types) : dreuse::program(s, d.mesh, types);
+        if (cp && dreuse::mode() == 2) dreuse::check_program(cp, program_for(s, d.mesh ? ProgramKind::Mesh : ProgramKind::Graphics, types));
+        if (!cp) {
+            ParLock lk(d.mesh);   // (graphics programs: each thread's picks, program_pick's own lock)
+            cp = program_for(s, d.mesh ? ProgramKind::Mesh : ProgramKind::Graphics, types);
+            if (cp && cp->ready.load(std::memory_order_acquire) && !cp->failed) dreuse::note_picked(cp);
+        }
     }
+    if (cp) cp = variant_standin(cp, s, d, at, topo, types);   // (VSTAND1: a ready variant of the same shaders while this one is made)
     if (use.on) use.program(cp, cp && cp->ready.load(std::memory_order_acquire));
     {   // (longshot, a test) RX_VK_NO_MESH=1: task / mesh draws left out, to see what they draw; =2: the others left out
         static const int no_mesh = getenv("RX_VK_NO_MESH") ? atoi(getenv("RX_VK_NO_MESH")) : 0;
@@ -10799,6 +11817,11 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         }
         if (use.on) use.pipeline(pe->ready.load(std::memory_order_acquire), use_counters.pipes_new != pipes_new);
     }
+    if (pe->waited != 2) {   // (WAITK1: whether its draws wait for it, as may_skip below has it)
+        // (WAITK2, test10.log: "0 of older ones kept". A draw into a target new this frame waits too, and at one time or another nearly
+        // every pipeline drew into one: the 900 places were taken by those. They count once one of them was really waited for, below)
+        if (fullscreen_pass || char_draw_wait) must_wait_note(*pe);
+    }
     if (!pe->ready.load(std::memory_order_acquire)) {
         // (2026-12-03, PR_WAIT_CAP) Evicted 3D mesh pipelines (PR1/KR2, pe->cached_rebuild) previously bypassed
         // PIPE_BRIEF_WAIT (6 ms/frame) and called unbounded wait_for(), causing 106.7 ms (2 pl) and 125.5 ms (10 pl)
@@ -10855,6 +11878,8 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
                 const char* why = fullscreen_pass ? "fs" : char_draw_wait ? "char" : pr_rebuild ? "pr" : static_map_target(at) ? "ss2" :
                                   !targets_persistent(at) ? "!persist" : "wmem";
                 wait_for(pe->ready, why);
+                pipe_wait_note(why, pe->cached_rebuild);
+                if (pe->waited != 2) must_wait_note(*pe);   // (WAITK2)
             }
         }
     }
@@ -10966,7 +11991,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         PROF_HOT(PROF_DESC);
         FINE_N(FC_BUILDS, 1);
         trace_tex_hit = nullptr, trace_tex_mask = 0;
-        build_descriptors(s, p);   // (textures first used here are uploaded by the recording's upload command buffer)
+        dreuse::build(s, p);   // (textures first used here are uploaded by the recording's upload command buffer)
         FINE_N(FC_WRITES, (int64_t)dw().writes.size());
         static std::string last_logged;
         if (dump_on()) {
@@ -10993,6 +12018,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     }
     static const bool barrier_every = env_on("RX_VK_BARRIER_EVERY_DRAW");   // (an experiment: a pass each)
     if (barrier_every) end_pass(cmd);
+    if (dump_on()) gpu_truth::before_draw(cmd, s, p);   // (GPUTRUTH1)
     if (lean_mode == 1) {
         if (tl_reactive_wanted) [[unlikely]] reactive_scene_draw(cmd, p, s, at);
     } else {
@@ -11012,12 +12038,13 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         depth_fb = at.depth_layout == VK_IMAGE_LAYOUT_GENERAL;
         if (depth_fb)
             for (const auto& ds : dw().depth_samples)
-                if (ds.tex == at.depth) dw().imgs[ds.img_index].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                if (ds.tex == at.depth) dw().imgs[ds.img_index].imageLayout = VK_IMAGE_LAYOUT_GENERAL, dw().kept_id = 0;
     }
     if (depth_fb || prev_depth_fb) descriptors_disturbed();
     for (Texture* t : gfx_depth_sampled()) {   // (empty with the switch off)
         if (!is_depth_texture(t)) continue;
         const VkImageLayout want = (depth_fb && t == at.depth) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        if (t->layout != want && pass().open) gprof_count("a sampled depth's layout changes", p.key);   // (PASSEND1)
         if (t->layout != want) end_pass(cmd);
         texture_transition_layout(cmd, t, want);
     }
@@ -11097,7 +12124,12 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
 fallback_next_record:
     const FallbackRole fallback_role = p.fallback && d.mesh ? fallback_role_of(p, s, at, d) : FallbackRole::None;
     if (fallback_role == FallbackRole::DepthOnly && fallback_list_held(d.indirect)) SKIP_HERE();
-    if (p.fallback && d.mesh && !fallback_record(cmd, p, d)) {
+    if (p.fallback && d.mesh && fallback_batch_records) {
+        fallback_draw_records = fallback_batch_records;   // (FBATCH1: at its batch's end: its records are made, its slice set)
+    } else if (const BatchTake took = p.fallback && d.mesh ? fallback_batch_take(cmd, s, p, d) : kNot; took != kNot) {
+        if (took == kTaken && fallback_role == FallbackRole::Colour) fallback_list_hold(d.indirect, false);
+        return;   // (drawn at the batch's end, or just now, after it)
+    } else if (p.fallback && d.mesh && !fallback_record(cmd, p, d)) {
         if (fallback_role == FallbackRole::Colour && p.compute_state.load(std::memory_order_acquire) == 1)
             fallback_list_hold(d.indirect, true);
         SKIP_HERE();
@@ -11158,6 +12190,8 @@ fallback_next_record:
         }
     }
     probe_draw(s, p, ps.draws);   // (longshot: RX_VK_PROBE)
+    static const bool repeats = repeat_count_on();   // (RPT1)
+    if (repeats && !fallback_sub) [[unlikely]] repeat_note(s, p, d, at, pl);
     gprof_run(cmd, p.key);   // (RX_VK_PASS_TIMING=2)
     ps.prog = p.key;
     if (!ps.first_prog) ps.first_prog = p.key;
@@ -11169,6 +12203,7 @@ fallback_next_record:
         }
     }
     ps.sampled_targets |= samples;
+    ps.sampled_alone |= (uint16_t)(samples & ~writes);   // (FBRUN1)
     ps.written |= writes;
     if (pl != cb.pipeline) {
         FINE_SCOPE(FT_BINDPL);
@@ -11283,7 +12318,7 @@ fallback_next_record:
             static const bool occ_fallback = env_on("RX_VK_OCC_FALLBACK");
             if (occ_fallback) occ.issue();
             else occ.drop(kOccReturned);
-            vkCmdDrawIndirect(cmd, fallback_draw_records, 0, 1, sizeof(VkDrawIndirectCommand));   // (its count: the records taken)
+            vkCmdDrawIndirect(cmd, fallback_draw_records, fallback_draw_offset, 1, sizeof(VkDrawIndirectCommand));   // (its count: the records taken)
             st_mesh++;
             st_draws++, ps.draws++;
             if (++fallback_sub < fallback_subs) goto fallback_next_record;   // (base PS5, RX_VK_FB_MULTI: the next record)
@@ -14144,6 +15179,26 @@ void pipeline_sweep() {
     const uint64_t after = vk_retirement_value();
     if (!after) return;
     const size_t before = pipelines.size();
+    const size_t most = pipe_keep();   // (PIPEKEEP1)
+    const uint32_t must_keep = most ? (uint32_t)keep : pr_must_areas(g, (uint32_t)keep);   // (WAITK1)
+    size_t must_kept = 0;
+    std::unordered_set<uint64_t> spared;   // (PIPEKEEP1: old enough to go, and kept: there is room for them)
+    if (most) {
+        std::vector<std::pair<uint64_t, uint64_t>> old;   // (waited for, then the area last drawn in; the key)
+        for (const auto& kv : pipelines) {
+            const uint32_t a = kv.second->area.load(std::memory_order_relaxed);
+            if (a + (uint32_t)keep <= g) old.push_back({(uint64_t)(kv.second->waited == 2) << 32 | a, kv.first});
+        }
+        const size_t go = before > most ? std::min(before - most, old.size()) : 0;
+        std::sort(old.begin(), old.end());
+        for (size_t i = go; i < old.size(); i++) spared.insert(old[i].second);
+        if (!go) {
+            if (!old.empty())
+                logf("vk: area %u: %zu pipelines, %zu of them not drawn in the last %d areas: all kept (%lld let go so far, %lld of them "
+                     "made again; PIPEKEEP1, at most %zu)", g, before, old.size(), keep, (long long)pr_let_go, (long long)pr_again, most);
+            return;
+        }
+    }
     std::vector<PrDead> out;
     std::unordered_set<const Program*> left;   // (PR2: the programs of what leaves)
     for (auto it = pipelines.begin(); it != pipelines.end();) {
@@ -14152,6 +15207,14 @@ void pipeline_sweep() {
         if (!pl || e->job_open.load(std::memory_order_acquire) || !e->ready.load(std::memory_order_acquire) ||
             e->quick.load(std::memory_order_relaxed) == quick_pipe::kMaking || e->area.load(std::memory_order_relaxed) + (uint32_t)keep > g) {
             ++it;
+            continue;
+        }
+        if (!spared.empty() && spared.count(it->first)) {   // (PIPEKEEP1)
+            ++it;
+            continue;
+        }
+        if (e->waited == 2 && e->area.load(std::memory_order_relaxed) + must_keep > g) {   // (WAITK1)
+            ++it, must_kept++;
             continue;
         }
         try {
@@ -14179,9 +15242,9 @@ void pipeline_sweep() {
         pr_dead.insert(pr_dead.end(), out.begin(), out.end());
     }
     logf("vk: area %u: %zu pipelines not drawn in the last %d areas let go (%zu programs with none left), %zu kept (%lld let go so "
-         "far, %lld of them drawn again and made again, %lld destroyed; RX_VK_PIPE_AREAS)", g, out.size(), keep, programs_gone,
-         before - out.size(), (long long)pr_let_go,
-         (long long)pr_again, (long long)pr_destroyed.load());
+         "far, %lld of them drawn again and made again, %lld destroyed; RX_VK_PIPE_AREAS); %zu of older ones kept for %u areas, their "
+         "draws wait for them (WAITK1)", g, out.size(), keep, programs_gone, before - out.size(), (long long)pr_let_go,
+         (long long)pr_again, (long long)pr_destroyed.load(), must_kept, must_keep);
 }
 /// (PR1) Each present (vk_replay.cpp log_frame_stats): the area count (pr_area) and the let-go pipelines the GPU is done with
 extern "C" int hos_oot_menu_pages(void);   // (host/oot_menu.c, MC1: the pause menu or a page opened from it)
@@ -14686,6 +15749,7 @@ int64_t draw_slotgen_saves() {   // (Descriptor reuse: of those, what the global
 void pipeline_cache_play() {
     play_cache_begin();
     programs_play_begin();   // (the census: what is made from here on is made in play)
+    lazy_modules_to_file();   // (LAZYDISK1)
 #ifdef __linux__
     // (longshot) On Linux with <= 20 GB of RAM (the Steam Deck's 16 GB shared memory and 16 GB PCs) or when memory pressure is
     // already active (or RX_VK_DROP_MODULES=1), the VkShaderModules of ready programs whose pipelines were built in precompile_run
@@ -14924,7 +15988,9 @@ void kept_ready_pressure() {
     // (252.log: at 1280, dipping to 1277 MB evicted 11,377 of 12,162 pre-warmed pipelines, causing 656 mid-play rebuilds
     // including Link's wet-water and turn pipelines; 960 keeps pre-warmed pipelines resident during healthy 1.0-1.5 GB play
     // while still releasing unused ones well above HOS_PS5_TEX_RESERVE_MB=768 / HOS_PS5_MEM_LOW_MB=384. 0: off)
-    static const uint64_t line = (uint64_t)(getenv("RX_VK_KEPT_READY_PRESSURE_MB") ? std::max(0, atoi(getenv("RX_VK_KEPT_READY_PRESSURE_MB"))) : 960) << 20;
+    // (2026-12-17, KRLINE1: 832 from 960. The game's own cold memory makes room now (PIN1, host/ps5/win32_ps5.c): 11,000 of these are
+    // ~200 MB, and each one let go that a draw asks for again is built in play, with the draw waiting or left out)
+    static const uint64_t line = (uint64_t)(getenv("RX_VK_KEPT_READY_PRESSURE_MB") ? std::max(0, atoi(getenv("RX_VK_KEPT_READY_PRESSURE_MB"))) : 832) << 20;
     if (!line || !kept_ready_n.load(std::memory_order_relaxed)) return;
     static const int64_t min_s = getenv("RX_VK_KEPT_READY_MIN_S") ? std::max(0, atoi(getenv("RX_VK_KEPT_READY_MIN_S"))) : 60;
     // (2026-12-02, KR_PACE) 128 every 250 ms instead of 1000 every 2 s: same ~512/s release rate, 8x smaller per-frame spike
@@ -14948,8 +16014,17 @@ void kept_ready_pressure() {
     size_t left = 0;
     {
         std::lock_guard lk(kept_ready_mu);
+        // (WAITK1: those a draw would wait for only once memory is at the reserve, and then last. 832 MB until 2026-12-17: the field dips
+        // under that, and 702 of those let go were asked for again in test22)
+        static const uint64_t must_line = pipe_keep() ? 768ull << 20 : kMustLine;
+        std::lock_guard ml(must_wait.mu);
+        must_wait_load();
         for (const auto& [key, k] : kept_ready)
-            if (k.pl && now - k.made > min_s * 1'000'000'000ll) old.push_back({k.made, key});
+            if (k.pl && now - k.made > min_s * 1'000'000'000ll) {
+                const bool must = must_wait.keys.count(key) != 0;
+                if (must && room >= must_line) continue;
+                old.push_back({must ? k.made + (INT64_MAX >> 1) : k.made, key});
+            }
         std::sort(old.begin(), old.end());
         if (old.size() > batch) old.resize(batch);
         for (const auto& [made, key] : old) {
@@ -14976,6 +16051,7 @@ void kept_ready_pressure() {
 #endif
 }
 void kept_ready_sweep() {
+    must_wait_save();        // (WAITK1)
     kept_ready_pressure();   // (KR2)
     static const int64_t age_s = getenv("RX_VK_KEPT_READY_S") ? std::max(0, atoi(getenv("RX_VK_KEPT_READY_S"))) : 0;   // (off by default: 36.log, the rebuilds on the replay thread hitched)
     if (!age_s || !kept_ready_n.load(std::memory_order_relaxed)) return;

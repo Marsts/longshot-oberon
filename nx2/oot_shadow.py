@@ -18,7 +18,28 @@ HOOK = ("{ extern void hos_oot_shadow(Ctx *c, uint64_t shadow); hos_oot_shadow(c
         "   /* (nx2/oot_shadow.py: the sun's shadow resolution) */")
 
 
+# (2026-12-17, SHADOWSIDE1; Longshot #2895's site shadow.characterSide) f_8049dd00 sizes each shadow-casting character's own shadow map
+# every frame: a factor of the camera's distance times the object's base side (+0x6b0), made an integer, at least 1, and stored at the
+# object's +0x5e8, from which the render target, its viewport and its matrices are made. The side drifts by a few texels nearly every
+# frame, and every new side is a new render target: made, drawn into once and thrown away. The hook runs after the csinc, before the
+# store (host/oot_shadow.c hos_shadow_side).
+SIDE = 0x8049f1ec
+SIDE_WORDS = (0xbd46b361, 0x1e200980, 0x5e21d821, 0x1e210800, 0x1e380008, 0x7100051f, 0x1a9fc508, 0xb905eb68)   # (from SIDE - 0x18 on)
+SIDE_HOOK = ("{ extern uint32_t hos_shadow_side(uint32_t side); c->x[8] = hos_shadow_side((uint32_t)c->x[8]); }"
+             "   /* (nx2/oot_shadow.py: a character's shadow map keeps one size) */")
+
+
+def install_side(lifter, img, build_id):
+    if build_id != BUILD_ID or any(img.word(SIDE - 0x18 + 4 * i) != word for i, word in enumerate(SIDE_WORDS)):
+        print("character shadow size: unsupported code, left out")
+        return 0
+    lifter.after[SIDE] = (lifter.after[SIDE] + "\n" if SIDE in lifter.after else "") + SIDE_HOOK
+    print("character shadow size: hooked")
+    return 1
+
+
 def install(lifter, img, build_id):
+    install_side(lifter, img, build_id)
     if build_id != BUILD_ID or any(img.word(SITE + 4 * i) != word for i, word in enumerate(WORDS)):
         print("shadow resolution: unsupported cascade code, left out")
         return 0

@@ -40,6 +40,12 @@ bool run_open();
 /// True when a transparent run is currently open on `color` specifically
 bool run_open_on(const Texture* color);
 
+/// (2026-12-16, RRUN1) begin_run would not open a run on `color` any more this frame (its kMaxRuns used up, or it failed): the
+/// caller then leaves the pass open. It ended the pass first and asked after, so past the 16th run of a frame every blended draw
+/// got a pass of its own: the snow of the frozen Zora's Domain, 146 small draws in a row of about 105 us each, 15 ms of the GPU
+/// for work that overlaps in one pass. RX_VK_REACTIVE_KEEP_PASS=0: as before
+bool run_refused(const Texture* color);
+
 /// Begin a new run of 3D transparent draws into `color`: copies `color` aside into `opaque`. Called outside a pass.
 bool begin_run(VkCommandBuffer cmd, Texture* color, uint32_t level, uint32_t layer, uint32_t width, uint32_t height);
 

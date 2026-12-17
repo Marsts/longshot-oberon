@@ -1,0 +1,456 @@
+#version 450
+// (2026-12-16, LSG2, LSG3) A made frame that comes from the pictures alone (vk_lossless.cpp: Lossless Scaling's shaders), helped
+// where it is weak and left alone where it is strong. Strong: leaves, smoke, sparks, water, shadows, all that the game's motion
+// says nothing of. Weak: what repeats (steps, columns, grass) beside something that moves, and Link when he turns fast: two of
+// him, half as strong, or his edges bent (test6.log's recordings). There the game knows better: the camera's motion for the still
+// world and each figure's own motion (the same FSR 3.1 is given). So:
+//   pass 0 (figures) where the figures were (bit 0), will be halfway (bit 1) and are (bit 2), their own motion halfway
+//   pass 1 (grow)    those outlines closed over their small gaps and 6 pixels wider (4 times: across and down, out and back in)
+//   pass 2 (ground)  each 8x8 tile: the still world's motion in it; is it all light (Navi)?
+//   pass 3 (fill)    that motion where a figure covers the whole tile, from the tiles around; the light tiles' glow around them
+//   pass 4 (mark)    does a tile look different in the two frames where the camera says they show the same place, and no figure
+//                    stood there: something the game's motion does not know. A shadow passing over is not (the same colours, darker)
+//   pass 5 (spread)  those tiles grown along the way the world moves between the two frames, as what moves is somewhere between
+//   pass 6 (weight)  how far the still world is to be taken from the two frames themselves
+//   pass 7 (apply)   it is, and a figure from the two frames by its own motion, where both agree; the made frame everywhere else
+// What lies behind a figure in one frame is taken from the other one alone: no second, half strong Link beside him
+// (2026-12-16, LSG4, pc.more) The same for the still world's own near things: a tree trunk or a gravestone close to the camera, which
+// the world behind slides past when the camera turns. The frame before's depth is kept (pass 8), and what either frame has hidden
+// behind something nearer is taken from the other alone; the mark pass does not take it for something moving any more. And what is
+// laid over the picture as a whole, as the darkening at the edges while a target is locked on, stands still while the world moves
+// under it: where a strip along the picture's edge comes from one frame alone, its brightness is brought to what it is there
+#ifndef PASS
+#define PASS 7
+#endif
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant, row_major) uniform P {
+    mat4 reproject;   // (the new frame's jittered clip space to the frame before's without its jitter: dlss_prep.comp's)
+    vec2 jitter;      // (the new frame's, in clip space)
+    ivec2 size;       // (the made frame's)
+    ivec2 render;     // (the motion's and the depth's)
+    int mode;         // (1: on; 2: on, and what it does shown: green the still world, blue a figure by its own motion, red left alone)
+    int turn;         // (grow: 0 .. 3)
+    int more;         // (LSG4: 1 on, 2 on and the frame before's depth is there)
+} pc;
+const int kTile = 8;
+#define half_size ((pc.size + 1) / 2)
+#define tiles ((pc.size + kTile - 1) / kTile)
+
+bool inside(vec2 uv) { return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))); }
+float gap(vec3 x, vec3 y) { const vec3 d = abs(x - y); return max(d.r, max(d.g, d.b)); }
+
+#define USES_DEPTH (PASS == 0 || PASS == 2 || PASS == 4 || PASS == 6 || PASS == 7)
+#if USES_DEPTH
+layout(binding = 2) uniform sampler2D depth;      // (reversed: 1 - the game's)
+layout(binding = 3) uniform sampler2D motion;     // (render pixels from the new frame toward the one before, the figures' own in it)
+ivec2 texel(vec2 uv) { return clamp(ivec2(uv * vec2(pc.render)), ivec2(0), pc.render - 1); }
+/// The camera's motion of what the new frame shows at uv, toward the frame before, in 0..1 of the picture (dlss_prep.comp's)
+vec2 camera(vec2 uv) {
+    const float d = 1.0 - texelFetch(depth, texel(uv), 0).r;
+    const vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d * 2.0 - 1.0, 1.0);
+    const vec4 before = pc.reproject * clip;
+    if (before.w <= 1e-6) return vec2(0.0);
+    const vec2 then = before.xy / before.w, now = clip.xy - pc.jitter;
+    return vec2(then.x - now.x, now.y - then.y) * 0.5;
+}
+/// Whether a figure is there: its own motion (render pixels) is not the camera's
+bool figure(ivec2 t, out vec2 own) {
+    own = texelFetch(motion, t, 0).xy;
+    const vec2 c = camera((vec2(t) + 0.5) / vec2(pc.render)) * vec2(pc.render);
+    return length(own - c) > 1.5 + 0.03 * length(c);
+}
+#endif
+#if PASS == 4 || PASS == 6 || PASS == 7
+layout(binding = 4) uniform sampler2D scene_a;    // (the frame before, without its HUD)
+layout(binding = 5) uniform sampler2D scene_b;    // (the new frame, without its HUD)
+#elif PASS == 2
+layout(binding = 4) uniform sampler2D scene_b;
+#endif
+#if PASS == 2 || PASS == 4 || PASS == 6 || PASS == 7
+layout(binding = 1, r32ui) uniform readonly uimage2D outlines;
+uint outline(vec2 uv) { return imageLoad(outlines, clamp(ivec2(uv * vec2(half_size)), ivec2(0), half_size - 1)).r; }
+const uint kThen = 1u, kMiddle = 2u, kNow = 4u;
+#endif
+#if PASS == 4 || PASS == 6 || PASS == 7
+layout(binding = 6) uniform sampler2D ground;     // (yz: the still world's motion, 0..1 of the picture; w: a light's glow near; passes
+                                                  // 6 and 7, x: something the game does not know moves here)
+/// The still world's motion at uv of the new frame: behind a figure, that of the tiles around it
+vec2 world(vec2 uv) {
+    if ((outline(uv) & kNow) == 0u) return camera(uv);
+    return texelFetch(ground, clamp(ivec2(uv * vec2(tiles)), ivec2(0), tiles - 1), 0).yz;
+}
+/// Where the new frame shows the still surface that is at u halfway between the two frames; m: its motion
+vec2 still_at(vec2 u, out vec2 m) {
+    m = world(u);
+    for (int i = 0; i < 2; i++) m = world(clamp(u - 0.5 * m, vec2(0.0), vec2(1.0)));
+    return u - 0.5 * m;
+}
+#endif
+
+#if PASS == 4 || PASS == 6 || PASS == 7
+layout(binding = 9) uniform sampler2D depth_then;   // (LSG4: the frame before's depth, reversed)
+float nearness(vec2 uv) { return texelFetch(depth, texel(uv), 0).r; }
+/// Whether the frame before shows the still surface the new one has at q (its motion m), or something nearer over it
+bool seen_then(vec2 q, vec2 m) {
+    if (pc.more < 2) return true;
+    const vec4 before = pc.reproject * vec4(q.x * 2.0 - 1.0, 1.0 - q.y * 2.0, (1.0 - nearness(q)) * 2.0 - 1.0, 1.0);
+    if (before.w <= 1e-6) return true;
+    const float is = 0.5 - 0.5 * before.z / before.w;
+    // (and the pixels around: an edge's are half the near thing's)
+    const vec2 size = vec2(textureSize(depth_then, 0)), at = clamp((q + m) * vec2(pc.render), vec2(1.0), vec2(pc.render) - 1.0);
+    const vec4 g0 = textureGather(depth_then, (at - 0.5) / size), g1 = textureGather(depth_then, (at + 0.5) / size);
+    const vec4 g = max(g0, g1);
+    const float there = max(max(g.x, g.y), max(g.z, g.w));
+    return there <= max(is, 0.0) * 1.12 + 2e-6;
+}
+/// What is halfway at u: m its motion, q where the new frame has it; b and a: the new frame shows it there, the frame before does.
+/// edge: how far apart (pixels) the motions met on the way are: over a few, something near ends here
+void find(vec2 u, out vec2 q, out vec2 m, out bool b, out bool a, out float edge) {
+    edge = 0.0;
+    if (pc.more == 0) {
+        q = still_at(u, m);
+        b = inside(q) && (outline(q) & kNow) == 0u, a = inside(q + m) && (outline(q + m) & kThen) == 0u;
+        return;
+    }
+    // (what is around u, 6 and 24 pixels away: the nearest thing, and whether it is all one surface, as most of the picture is)
+    const float own = nearness(u);
+    float near = own * 1.12 + 2e-6, least_by = own;
+    vec2 by = vec2(-1.0);
+    for (int i = 0; i < 8; i++) {
+        const vec2 o = vec2(i % 4 == 0 ? 1.0 : i % 4 == 1 ? -1.0 : 0.0, i % 4 == 2 ? 1.0 : i % 4 == 3 ? -1.0 : 0.0);
+        const vec2 v = u + o * (i < 4 ? 6.0 : 24.0) / vec2(pc.size);
+        const float n = nearness(v);
+        if (n > near) near = n, by = v;
+        least_by = min(least_by, n);
+    }
+    vec2 c[5], at[5];
+    at[0] = u, c[0] = world(u);
+    at[1] = clamp(u - 0.5 * c[0], vec2(0.0), vec2(1.0)), c[1] = world(at[1]);
+    float best = -1.0, least = 1e9;
+    int far = 0;
+    if (by.x < 0.0 && least_by > own * 0.88 - 2e-6 && length((c[1] - c[0]) * vec2(pc.size)) < 1.0 + 0.04 * length(c[0] * vec2(pc.size))) {
+        m = c[1], q = u - 0.5 * c[0], best = nearness(at[1]);
+    } else {
+        for (int i = 2; i < 5; i++) at[i] = clamp(u - 0.5 * c[i - 1], vec2(0.0), vec2(1.0)), c[i] = world(at[i]);
+        m = c[4], q = u - 0.5 * c[3];
+        for (int i = 0; i < 5; i++) {
+            edge = max(edge, length((c[i] - c[0]) * vec2(pc.size)));
+            const float n = nearness(at[i]);
+            if (n < least) least = n, far = i;
+            if (i == 4 || length((c[i + 1] - c[i]) * vec2(pc.size)) > 1.0 + 0.04 * length(c[i] * vec2(pc.size))) continue;
+            const float k = nearness(at[i + 1]);   // (the surface at at[i + 1] comes to u halfway: of two that do, the nearer is seen)
+            // (the place looked at is kept, not one worked out again: that could lie past an edge)
+            if (k > best * 0.98) best = max(k, best), m = c[i + 1], q = u - 0.5 * c[i];
+        }
+    }
+    // (something near whose edge comes over u halfway, while at u itself the new frame shows what is behind)
+    if (by.x >= 0.0) {
+        const vec2 n = world(by), p = clamp(u - 0.5 * n, vec2(0.0), vec2(1.0)), o = world(p);
+        const float k = nearness(p);
+        edge = max(edge, length((n - c[0]) * vec2(pc.size)));
+        if (k > best && length((o - n) * vec2(pc.size)) <= 1.0 + 0.04 * length(n * vec2(pc.size))) best = k, m = o, q = u - 0.5 * n;
+    }
+    const bool shown = best >= 0.0;
+    if (!shown) m = c[far], q = u - 0.5 * m;   // (nothing the new frame shows comes here: what is behind, in the frame before)
+    else {   // (worked out once more, where that stays on the same thing)
+        const vec2 r = u - 0.5 * m;
+        if (abs(nearness(clamp(r, vec2(0.0), vec2(1.0))) - best) <= 0.12 * best) q = r;
+    }
+    b = shown && inside(q) && (outline(q) & kNow) == 0u;
+    a = inside(q + m) && (outline(q + m) & kThen) == 0u && seen_then(shown ? clamp(q, vec2(0.0), vec2(1.0)) : at[far], shown ? m : q + m - at[far]);
+    if (b && pc.more == 2) {   // (a pixel beside something nearer has a little of it: the frame that has none is enough, else one further out)
+        const ivec2 t = ivec2(floor(q * vec2(pc.render)));
+        float most = nearness(q) * 1.12 + 2e-6;
+        ivec2 toward = ivec2(0);
+        for (int i = 0; i < 4; i++) {
+            const ivec2 o = ivec2(i == 0 ? 1 : i == 1 ? -1 : 0, i == 2 ? 1 : i == 3 ? -1 : 0);
+            const float n = texelFetch(depth, clamp(t + o, ivec2(0), pc.render - 1), 0).r;
+            if (n > most) most = n, toward = o;
+        }
+        if (toward != ivec2(0)) {
+            if (a) b = false;
+            else q -= vec2(toward) / vec2(pc.render);
+        }
+    }
+}
+#endif
+
+#if PASS == 6 || PASS == 7
+/// The still world from the frame before (at a) and the new one (at b); near a light the darker of the two: its glow lies elsewhere
+/// on each, and the weight pass puts it back where it belongs
+vec3 unlit(vec2 a, bool has_a, vec2 b, bool has_b, float glow) {
+    if (!has_b) return textureLod(scene_a, a, 0.0).rgb;
+    const vec3 cb = textureLod(scene_b, b, 0.0).rgb;
+    if (!has_a) return cb;
+    const vec3 ca = textureLod(scene_a, a, 0.0).rgb;
+    return mix(0.5 * (ca + cb), min(ca, cb), glow);
+}
+#endif
+
+#if PASS == 0   // ---- figures (a dispatch over the motion's pixels; both images cleared before) ----
+layout(binding = 0, r32ui) uniform uimage2D outlines;
+layout(binding = 1, r32ui) uniform uimage2D middles;   // (the nearest one's motion: 8 bits of nearness, 12 and 12 of motion in quarter pixels)
+void main() {
+    const ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(t, pc.render))) return;
+    vec2 own;
+    if (!figure(t, own)) return;
+    const vec2 u = (vec2(t) + 0.5) / vec2(pc.render), m = own / vec2(pc.render);
+    for (int k = 0; k < 3; k++) {
+        const vec2 at = u + m * (1.0 - 0.5 * float(k));
+        if (inside(at)) imageAtomicOr(outlines, min(ivec2(at * vec2(half_size)), half_size - 1), 1u << k);
+    }
+    const ivec2 q = ivec2(round(m * vec2(pc.size) * 4.0)) + 2048;
+    if (any(lessThan(q, ivec2(1))) || any(greaterThan(q, ivec2(4095)))) return;   // (over 512 pixels: not followed)
+    const uint near = uint(clamp((log2(max(texelFetch(depth, t, 0).r, 1e-7)) + 24.0) * (254.0 / 24.0), 0.0, 254.0)) + 1u;
+    const uint word = near << 24 | uint(q.x) << 12 | uint(q.y);
+    const ivec2 at = ivec2(floor((u + 0.5 * m) * vec2(half_size)));
+    for (int y = 0; y < 2; y++)
+        for (int x = 0; x < 2; x++) {
+            const ivec2 p = at + ivec2(x, y);
+            if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, half_size))) imageAtomicMax(middles, p, word);
+        }
+}
+#elif PASS == 1   // ---- grow: out by 13 half size pixels, back in by 10 ----
+layout(binding = 0, r32ui) uniform writeonly uimage2D to;
+layout(binding = 1, r32ui) uniform readonly uimage2D from;
+void main() {
+    const ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(t, half_size))) return;
+    const ivec2 way = (pc.turn & 1) == 0 ? ivec2(1, 0) : ivec2(0, 1);
+    const bool in_again = pc.turn >= 2;
+    const int r = in_again ? 10 : 13;
+    uint m = in_again ? 7u : 0u;
+    for (int i = -r; i <= r; i++) {
+        const uint v = imageLoad(from, clamp(t + i * way, ivec2(0), half_size - 1)).r;
+        m = in_again ? m & v : m | v;
+    }
+    imageStore(to, t, uvec4(m));
+}
+#elif PASS == 2   // ---- ground ----
+layout(binding = 0, rgba16f) uniform writeonly image2D tile;   // (yz: the still world's motion; w: 1 known, 2 and 3 a light)
+void main() {
+    const ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(t, tiles))) return;
+    vec2 m = vec2(0.0), own;
+    float far = 2.0, known = 0.0;
+    int lit = 0;
+    float around = 0.0;   // (how bright it is ~100 pixels away, of each two sides the darker one: a light is white and well over that)
+    for (int k = 0; k < 4; k++) {
+        const float a = float(k) * 0.785398;
+        const vec2 at = (vec2(t) + 0.5) * float(kTile), o = 100.0 * vec2(cos(a), sin(a));
+        around += 0.25 * min(dot(textureLod(scene_b, (at + o) / vec2(pc.size), 0.0).rgb, vec3(1.0 / 3.0)),
+                             dot(textureLod(scene_b, (at - o) / vec2(pc.size), 0.0).rgb, vec3(1.0 / 3.0)));
+    }
+    for (int y = 0; y < 3; y++)
+        for (int x = 0; x < 3; x++) {
+            const vec2 u = (vec2(t * kTile) + (vec2(x, y) + 0.5) * (float(kTile) / 3.0)) / vec2(pc.size);
+            if (figure(texel(u), own)) {
+                const vec3 c = textureLod(scene_b, u, 0.0).rgb;
+                if (min(c.r, min(c.g, c.b)) > max(0.6, 1.7 * around)) lit++;
+            }
+            if ((outline(u) & kNow) != 0u) continue;
+            const float d = texelFetch(depth, texel(u), 0).r;
+            if (d < far) far = d, m = camera(u), known = 1.0;
+        }
+    imageStore(tile, t, vec4(0.0, m, known + (lit >= 3 ? 2.0 : 0.0)));
+}
+#elif PASS == 3   // ---- fill ----
+layout(binding = 0, rgba16f) uniform writeonly image2D filled;
+layout(binding = 1) uniform sampler2D tile;
+const ivec2 kWays[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(1, -1), ivec2(-1, 1), ivec2(-1, -1));
+void main() {
+    const ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(t, tiles))) return;
+    const vec4 here = texelFetch(tile, t, 0);
+    vec2 m = here.yz;
+    if (mod(here.w, 2.0) < 0.5) {
+        float all_w = 0.0;
+        vec2 sum = vec2(0.0);
+        for (int r = 1; r < 60; r++) {
+            for (int k = 0; k < 8; k++) {
+                const ivec2 p = t + kWays[k] * r;
+                if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, tiles))) continue;
+                const vec4 v = texelFetch(tile, p, 0);
+                if (mod(v.w, 2.0) < 0.5) continue;
+                const float w = 1.0 / float(r * r);
+                all_w += w, sum += w * v.yz;
+            }
+            if (all_w > 0.0 && r > 2) break;
+        }
+        if (all_w > 0.0) m = sum / all_w;
+    }
+    float glow = 0.0;   // (18 tiles around a light, every other one looked at: a light is larger than a tile)
+    for (int y = -18; y <= 18; y += 2)
+        for (int x = -18 + (y >> 1 & 1); x <= 18; x += 2)
+            if (texelFetch(tile, clamp(t + ivec2(x, y), ivec2(0), tiles - 1), 0).w > 1.5)
+                glow = max(glow, 1.0 - smoothstep(13.0, 18.0, length(vec2(x, y))));
+    imageStore(filled, t, vec4(0.0, m, glow));
+}
+#elif PASS == 4   // ---- mark ----
+layout(binding = 0, rgba16f) uniform writeonly image2D marks;
+void main() {
+    const ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(t, tiles))) return;
+    vec3 a = vec3(0.0), b = vec3(0.0);
+    float n = 0.0;
+    for (int y = 0; y < 3; y++)
+        for (int x = 0; x < 3; x++) {
+            const vec2 u = (vec2(t * kTile) + (vec2(x, y) + 0.5) * (float(kTile) / 3.0)) / vec2(pc.size);
+            vec2 q, m;
+            bool ok_b, ok_a;
+            float edge;
+            find(u, q, m, ok_b, ok_a, edge);
+            if (!ok_b || !ok_a) continue;
+            a += textureLod(scene_a, q + m, 0.0).rgb, b += textureLod(scene_b, q, 0.0).rgb, n += 1.0;
+        }
+    float mark = 0.0;
+    if (n > 2.5) {   // (the tile's mean: grass that shimmers is the same grass)
+        a /= n, b /= n;
+        float e = gap(a, b);
+        const float la = dot(a, vec3(1.0 / 3.0)), lb = dot(b, vec3(1.0 / 3.0)), k = min(la, lb) / max(max(la, lb), 1e-3);
+        const float shade = la > lb ? gap(a * k, b) : gap(b * k, a);
+        // (LSG4: toward the picture's edges a bright place too: what darkens them while a target is locked on)
+        const vec2 off = abs((vec2(t) + 0.5) * float(kTile) / vec2(pc.size) - 0.5);
+        const bool laid_over = pc.more != 0 && max(off.x, off.y) > 0.25 && k > 0.75;
+        if ((max(la, lb) < 0.6 || laid_over) && shade < 0.04) e = min(e, shade);
+        mark = smoothstep(0.05, 0.11, e);
+    }
+    imageStore(marks, t, vec4(mark, texelFetch(ground, t, 0).yzw));
+}
+#elif PASS == 5   // ---- spread ----
+layout(binding = 0, rgba16f) uniform writeonly image2D spread;
+layout(binding = 1) uniform sampler2D marks;
+void main() {
+    const ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(t, tiles))) return;
+    const vec4 here = texelFetch(marks, t, 0);
+    const vec2 way = 0.5 * here.yz * vec2(pc.size) / float(kTile);
+    const int steps = clamp(int(ceil(length(way) * 0.5)), 1, 12);
+    float m = 0.0;
+    for (int s = -steps; s <= steps; s++) {
+        const ivec2 at = t + ivec2(round(way * (float(s) / float(steps))));
+        for (int y = -2; y <= 2; y++)
+            for (int x = -2; x <= 2; x++) m = max(m, texelFetch(marks, clamp(at + ivec2(x, y), ivec2(0), tiles - 1), 0).x);
+    }
+    imageStore(spread, t, vec4(m, here.yzw));
+}
+#elif PASS == 6   // ---- weight ----
+layout(binding = 0, rgba16f) uniform writeonly image2D weight;   // (w: the weight; xyz: the light a glow adds there)
+layout(binding = 7, rgba8) uniform readonly image2D made;
+void main() {
+    const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, half_size))) return;
+    const vec2 u = min((vec2(g) + 0.5) / vec2(half_size), vec2(1.0));
+    vec2 q, m;
+    bool in_b, in_a;
+    float edge;
+    find(u, q, m, in_b, in_a, edge);
+    float w = 0.0;
+    vec3 light = vec3(0.0);
+    if ((in_a || in_b) && (outline(u) & kMiddle) == 0u) {
+        const vec4 t = textureLod(ground, u * vec2(pc.size) / vec2(kTile * tiles), 0.0);
+        w = 1.0 - smoothstep(0.1, 0.6, t.x);
+        if (in_a && in_b) w *= smoothstep(1.5, 5.0, max(length(m * vec2(pc.size)), edge));   // (the world stands: nothing to straighten)
+        if (w > 0.0 && pc.more != 0 && (!inside(q) || !inside(q + m))) {
+            // (LSG4: a strip along the edge, from one frame alone. What is laid over the picture brightens or darkens what moves under
+            // it: how much over this motion, from what both frames show further in, half of it from that frame's place to here)
+            const vec2 in_way = normalize((inside(q) ? -m : m) * vec2(pc.size));   // (away from the edge it comes in over)
+            const vec2 across = vec2(-in_way.y, in_way.x);
+            float la = 0.0, lb = 0.0, n = 0.0;
+            for (int k = 0; k < 4; k++)
+                for (int s = -2; s <= 2; s++) {
+                    const vec2 v = u + (in_way * (0.5 * length(m * vec2(pc.size)) + 10.0 + 14.0 * float(k)) + across * 14.0 * float(s)) / vec2(pc.size);
+                    vec2 qq, mm;
+                    bool bb, aa;
+                    float e;
+                    find(v, qq, mm, bb, aa, e);
+                    if (!bb || !aa || e > 4.0 + 0.15 * length(m * vec2(pc.size))) continue;   // (no near thing between)
+                    la += dot(textureLod(scene_a, qq + mm, 0.0).rgb, vec3(1.0)), lb += dot(textureLod(scene_b, qq, 0.0).rgb, vec3(1.0)), n += 1.0;
+                }
+            if (n > 5.0 && min(la, lb) > 0.02 * n) {
+                const float half_way = clamp(sqrt(la / lb), 0.7, 1.4);
+                const vec3 c = inside(q) ? textureLod(scene_b, q, 0.0).rgb : textureLod(scene_a, q + m, 0.0).rgb;
+                light += c * ((inside(q) ? half_way : 1.0 / half_way) - 1.0);
+            }
+        }
+        if (w > 0.0 && t.w > 0.0) {
+            // (a glow moves with its light, not with the world under it: the two frames have it elsewhere, the made frame where it
+            // belongs. What is soft in the difference is the glow)
+            float n = 0.0;
+            vec3 glow = vec3(0.0);
+            for (int y = -2; y <= 2; y++)
+                for (int x = -2; x <= 2; x++) {
+                    const vec2 o = 8.0 * vec2(x, y) / vec2(pc.size), b = q + o, a = q + m + o;
+                    const ivec2 p = ivec2((u + o) * vec2(pc.size));
+                    if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, pc.size)) || (outline(u + o) & kMiddle) != 0u) continue;
+                    const bool ok_b = inside(b) && (outline(b) & kNow) == 0u, ok_a = inside(a) && (outline(a) & kThen) == 0u;
+                    if (!ok_a && !ok_b) continue;
+                    glow += clamp(imageLoad(made, p).rgb - unlit(a, ok_a, b, ok_b, t.w), vec3(-0.1), vec3(0.5)), n += 1.0;
+                }
+            light += glow * t.w / max(n, 1.0);
+        }
+    }
+    imageStore(weight, g, vec4(light, w));
+}
+#elif PASS == 8   // ---- keep (LSG4): this frame's depth, for the next one ----
+layout(binding = 0, r32f) uniform writeonly image2D kept;
+layout(binding = 1) uniform sampler2D depth;
+void main() {
+    const ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(t, pc.render))) imageStore(kept, t, vec4(texelFetch(depth, t, 0).r));
+}
+#else   // ---- apply ----
+layout(binding = 0, rgba8) uniform image2D made;
+layout(binding = 7) uniform sampler2D weight;
+layout(binding = 8, r32ui) uniform readonly uimage2D middles;
+/// A figure's own motion at uv of the new frame, or v where none is
+vec2 own_at(vec2 uv, vec2 v) {
+    vec2 own;
+    return inside(uv) && figure(texel(uv), own) ? own / vec2(pc.render) : v;
+}
+void main() {
+    const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, pc.size))) return;
+    const vec2 px = 1.0 / vec2(pc.size), u = (vec2(g) + 0.5) * px;
+    const uint mid = imageLoad(middles, min(g / 2, half_size - 1)).r;
+    const vec4 lw = 0.25 * (textureLod(weight, u + vec2(2.0, 2.0) * px, 0.0) + textureLod(weight, u + vec2(-2.0, 2.0) * px, 0.0) +
+                            textureLod(weight, u + vec2(2.0, -2.0) * px, 0.0) + textureLod(weight, u + vec2(-2.0, -2.0) * px, 0.0));
+    const float w = lw.w;
+    if (mid == 0u && w <= 0.0 && pc.mode != 2) return;
+    const vec4 was = imageLoad(made, g);
+    vec3 c = was.rgb, shown = vec3(0.8, 0.1, 0.1);
+    if (mid != 0u) {
+        vec2 v = (vec2(ivec2(mid >> 12 & 4095u, mid & 4095u)) - 2048.0) * 0.25 * px;
+        for (int i = 0; i < 2; i++) v = own_at(u - 0.5 * v, v);
+        const vec2 at_a = u + 0.5 * v, at_b = u - 0.5 * v;
+        if (inside(at_a) && inside(at_b)) {
+            float e = 0.0;
+            vec3 both = vec3(0.0);
+            for (int y = -1; y <= 1; y++)
+                for (int x = -1; x <= 1; x++) {
+                    const vec2 o = 2.0 * vec2(x, y) * px;
+                    const vec3 a = textureLod(scene_a, at_a + o, 0.0).rgb, b = textureLod(scene_b, at_b + o, 0.0).rgb;
+                    e += gap(a, b);
+                    if (x == 0 && y == 0) both = 0.5 * (a + b);
+                }
+            const float k = 1.0 - smoothstep(0.06, 0.15, e / 9.0);
+            c = mix(c, both, k);
+            shown = mix(shown, vec3(0.1, 0.2, 0.9), k);
+        }
+    }
+    if (w > 0.0) {
+        vec2 q, m;
+        bool in_b, in_a;
+        float edge;
+        find(u, q, m, in_b, in_a, edge);
+        if (in_a || in_b) {
+            const float glow = textureLod(ground, u * vec2(pc.size) / vec2(kTile * tiles), 0.0).w;
+            c = mix(c, unlit(q + m, in_a, q, in_b, glow) + lw.rgb, w);
+            shown = mix(shown, vec3(0.1, 0.8, 0.1), w);
+        }
+    }
+    if (pc.mode == 2) c = mix(c, shown, 0.3);
+    imageStore(made, g, vec4(c, was.a));
+}
+#endif

@@ -41,6 +41,11 @@ struct Frame {
     float cut_val = 0.0f;                   ///< (FG_HOLD_LOG) metric value for reset_reason 4..6
     float frame_ms = 16.667f;               ///< since the frame before's
     uint64_t frame = 0;                     ///< texture_frame_no() when prepared
+    /// (2026-12-16, LSG2) The camera's part of motion can be told from it: this frame's jittered clip space to the frame before's
+    /// without its jitter (row major, dlss_prep.comp's reproject) and this frame's jitter in clip space. False: not known
+    bool has_reproject = false;
+    float reproject[16]{};
+    float clip_jitter[2]{};
 };
 
 /// FSR 3.1 is asked for at all: its upscaler (the Upscaler row) or its frame interpolation (the Frame generation row), or
@@ -95,6 +100,8 @@ void publish_temporal(VkImageView color, VkImageView depth, VkImage depth_image,
                       uint32_t width, uint32_t height, const float jitter[2], const fsr3_math::Camera& camera, bool reset,
                       uint64_t frame, VkCommandBuffer cmd = VK_NULL_HANDLE, uint8_t reset_reason = 0, float cut_val = 0.0f,
                       bool faded_near_actor = false);
+/// (LSG2) The reprojection the last published frame's motion was made with (vk_temporal.cpp, right after publish_temporal)
+void publish_reprojection(const float reproject[16], const float clip_jitter[2]);
 /// How many frames take_motion gave the chain's motion to (for the frame generation's log lines)
 uint64_t motions_taken();
 /// (GM1) The renderer's own frame interpolation asks for these inputs (RX_VK_FG_GAMEMV or RX_VK_FG_DUMP with frame generation on)
