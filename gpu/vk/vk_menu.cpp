@@ -1547,13 +1547,11 @@ Row rows[] = {
      "With the Aspect ratio at the monitor's shape: the pause, item and map menus, and what shows beside them. Loading "
      "screens and pre-rendered movies, which draw no world either, get the same sides. Changes at once.", hn_wide_menus, false, true},
 #ifdef __PROSPERO__
-    // (2026-12-13, HDRNOTE) the rows stay, marked: PS5 Vulkan's VideoOut swapchain (the prebuilt PS5_Mesa RADV) lists only 8-bit
-    // SDR formats, so HDR on falls back to SDR (vk_main.cpp: "the display lists no HDR10 surface"). They work once it lists HDR10
-    {TAB_GRAPHICS, "HDR (not supported under PS5 Vulkan)", nullptr, 0, 0, 0, nullptr, nullptr, nullptr, false, true, -1, true},
+    // (PS5 build 31 driver support) The HDR10 surface is offered only when PS5_Mesa and VideoOut support it.
     {TAB_GRAPHICS, "HDR", &opts.hdr, 0, 2, 1, tx_hdr,
-     "Not supported under PS5 Vulkan yet: its display output offers SDR only, so the picture stays SDR whatever is chosen here. "
-     "On PC: HDR10 out on an HDR display. Expanded: the game's SDR picture, its white at the paper white and its highlights up "
-     "to the peak. Native: the game's own HDR, told the display's peak and paper white.",
+     "HDR10 output requires an HDR display and PS5_Mesa HDR10 VideoOut support. If the driver does not list an HDR10 surface, "
+     "the picture stays SDR. Expanded: the game's SDR picture, its white at the paper white and its highlights up to the peak. "
+     "Native: the game's own HDR, told the display's peak and paper white.",
      nullptr, false, true},
 #else
     {TAB_GRAPHICS, "HDR", nullptr, 0, 0, 0, nullptr, nullptr, nullptr, false, true, -1, true},

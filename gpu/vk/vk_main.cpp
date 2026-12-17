@@ -4,6 +4,14 @@
 #include "vk_paths.h"
 #include "vk_loader.h"
 
+#ifdef __PROSPERO__
+// PS5_Mesa build 31's VideoOut framebuffer control. Weak references keep an
+// older RADV archive bootable; HDR is offered only when these hooks are present.
+extern "C" int wsi_videoout_set_hdr10(int enable) __attribute__((weak));
+extern "C" int wsi_videoout_output_range(void) __attribute__((weak));
+static bool ps5_hdr_refused;
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
@@ -823,6 +831,12 @@ bool swapchain_dlssg() { return swapchain_framegen() >= 2 && dlss_fg_runs(opts.f
 void retire_swapchain() {
     if (!dev.swapchain) return;
     device_wait_idle_locked();
+#ifdef __PROSPERO__
+    if (dev.hdr && wsi_videoout_set_hdr10) {
+        const int rc = wsi_videoout_set_hdr10(0);
+        if (rc != 0) logf("vk: VideoOut refused to restore SDR framebuffers (%d)", rc);
+    }
+#endif
     reflex_swapchain_destroyed();
     swap_views_drop();
     for (auto semaphore : dev.swap_rendered) vkDestroySemaphore(dev.device, semaphore, nullptr);
@@ -916,6 +930,15 @@ bool create_swapchain(uint32_t width, uint32_t height) {
     // settings), the picture then written by framegen_hdr. Otherwise the SDR one above, said once
     dev.hdr = false;
     if (opts.hdr) {
+#ifdef __PROSPERO__
+        const bool videoout_hdr = !ps5_hdr_refused && wsi_videoout_set_hdr10 && wsi_videoout_output_range &&
+                                  wsi_videoout_output_range() == 2;
+        if (!videoout_hdr)
+            logf("vk: HDR: PS5 VideoOut HDR is unavailable or the console output is SDR");
+#else
+        const bool videoout_hdr = true;
+#endif
+        if (videoout_hdr)
         for (const auto& f : formats)
             if ((f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) &&
                 f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT)
@@ -1044,6 +1067,18 @@ bool create_swapchain(uint32_t width, uint32_t height) {
              (int)result, width, height, (int)fmt.format, ci.imageUsage, (int)mode, ci.minImageCount);
         return false;
     }
+#ifdef __PROSPERO__
+    if (dev.hdr) {
+        const int rc = wsi_videoout_set_hdr10 ? wsi_videoout_set_hdr10(1) : -1;
+        if (rc != 0) {
+            logf("vk: HDR: VideoOut refused HDR10 framebuffers (%d)", rc);
+            vkDestroySwapchainKHR(dev.device, sc, nullptr);
+            ps5_hdr_refused = true;
+            dev.hdr = false;
+            return false;
+        }
+    }
+#endif
     if (vkGetSwapchainImagesKHR(dev.device, sc, &n, nullptr) != VK_SUCCESS || !n) {
         vkDestroySwapchainKHR(dev.device, sc, nullptr);
         return false;

@@ -37,6 +37,42 @@
 int sceSystemServiceLoadExec(const char *path, const char *const *argv);
 int sceKernelUsleep(unsigned microseconds);
 int32_t sceKernelMprotect(const void *address, size_t bytes, int protection);
+int sceKernelGetModuleList(int32_t *handles, size_t capacity, size_t *count);
+int sceKernelDlsym(int32_t handle, const char *symbol, void **addrp);
+
+/* PS5_Mesa's WSI calls these weak hooks so firmware without the HDR VideoOut
+   exports can still boot. Resolve at runtime instead of importing them. */
+static void *ps5_videoout_symbol(const char *name, const char *nid) {
+    int32_t handles[256]; size_t count = 0;
+    if (sceKernelGetModuleList(handles, 256, &count) != 0) count = 0;
+    for (size_t i = 0; i < count && i < 256; i++) {
+        void *address = NULL;
+        if (sceKernelDlsym(handles[i], name, &address) == 0 && address) return address;
+        address = NULL;
+        if (sceKernelDlsym(handles[i], nid, &address) == 0 && address) return address;
+    }
+    for (int32_t handle = 0; handle < 0x2040; handle = handle == 511 ? 0x2000 : handle + 1) {
+        void *address = NULL;
+        if (sceKernelDlsym(handle, name, &address) == 0 && address) return address;
+        address = NULL;
+        if (sceKernelDlsym(handle, nid, &address) == 0 && address) return address;
+    }
+    return NULL;
+}
+int ps5_title_videoout_change_attribute(int32_t handle, int32_t set, const void *attribute) {
+    typedef int (*fn_t)(int32_t, int32_t, const void *, const void *);
+    static fn_t fn;
+    static int looked;
+    if (!looked++) fn = (fn_t)ps5_videoout_symbol("sceVideoOutSubmitChangeBufferAttribute2", "HuViW4HnrOw");
+    return fn ? fn(handle, set, attribute, NULL) : -1;
+}
+int ps5_title_videoout_output_status(int32_t handle, void *status) {
+    typedef int (*fn_t)(int32_t, void *);
+    static fn_t fn;
+    static int looked;
+    if (!looked++) fn = (fn_t)ps5_videoout_symbol("sceVideoOutGetOutputStatus", "utPrVdxio-8");
+    return fn ? fn(handle, status) : -1;
+}
 
 #define UNIT 0x10000ULL                       /* commit granularity: Windows' allocation granularity */
 #define PIECE (16ULL << 30)                   /* reservation step */

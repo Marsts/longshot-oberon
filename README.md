@@ -146,8 +146,11 @@ Median 1,631 draws a frame in those runs. Routes differ between runs and version
 - **Frame generation needs AMD FSR 3.1 as the upscaler.** With the game's own upscaler or Off, frame generation gets
   only the camera's motion, not the characters': Link and NPCs ghost on the made frames. Keep the Upscaler row on
   **AMD FSR 3.1** (the shipped `longshot_options.ini` has it) while frame generation is on.
-- **HDR is not supported on the PS5 yet.** The menu's HDR rows are marked "(not supported under PS5 Vulkan)": the
-  console's Vulkan driver (PS5_Mesa) offers only 8-bit SDR output, so the picture stays SDR whatever is chosen.
+- **HDR10 output on PS5 requires the build 31 PS5_Mesa and PS5_Vulkan patch stacks** in `ps5/patches/`, plus an HDR
+  display and HDR enabled in the console's Video Output settings. The renderer selects HDR10 only when VideoOut reports
+  HDR and the Vulkan surface lists an HDR10 format; otherwise it keeps the SDR path. The title metadata declares the
+  VideoOut HDR capability required by the console. Driver patches are attributed in their patch headers to Press5elect,
+  Crux2, and OGBox; see `ps5/patches/README.md` for the pinned sources and Linux/WSL build route.
 - **FSR 3.1 runs without its sub-pixel jitter** (`RX_VK_FSR_JITTER=0` in the shipped `longshot_env.txt`, 3.3.0). Some of
   the game's effect layers (the Sacred Realm's platform glow, the shine on water) are drawn without the scene's jitter, and
   FSR dropped them for a frame several times a second. Edges are a touch less smoothed; Sharpness covers the softness.
@@ -319,7 +322,7 @@ Press **Touchpad + Options** (Touchpad click + Start) on your DualSense at any t
 
 | Tab | What's available on PS5 |
 |---|---|
-| **Graphics** | **Output resolution** (1080p / 1440p; applies on restart and switches the PS5 HDMI display mode), **Render scale** (`1.00` down to `0.35` in `0.05` steps, default `0.90`, **live**), **Sharpness** (`0–100`, default `30`, **live**), **Reactive mask** (`On`/`Off`, default `On`, **live**), **Frame generation** (`Off` / `2x`, default `2x`, **live**), **Game frame rate cap** (`30 fps locked` / `Unlocked`, default `30 fps`, **live**), **CRT filter** & lines, **HDR** (shown, but not supported under PS5 Vulkan yet: the picture stays SDR), **Anisotropic filtering**, **Shadow resolution** |
+| **Graphics** | **Output resolution** (1080p / 1440p; applies on restart and switches the PS5 HDMI display mode), **Render scale** (`1.00` down to `0.35` in `0.05` steps, default `0.90`, **live**), **Sharpness** (`0–100`, default `30`, **live**), **Reactive mask** (`On`/`Off`, default `On`, **live**), **Frame generation** (`Off` / `2x`, default `2x`, **live**), **Game frame rate cap** (`30 fps locked` / `Unlocked`, default `30 fps`, **live**), **CRT filter** & lines, **HDR** (HDR10 when the patched PS5_Vulkan VideoOut surface supports it; otherwise SDR), **Anisotropic filtering**, **Shadow resolution** |
 | **Audio** | **Volume**, **Speaker layout** (`Auto`, `Stereo`, `5.1`, `Mono`; channel layout changes apply on restart), **Microphone** (`Off` / DualSense mic for the ocarina) |
 | **Gameplay** | **FPS counter** (level, corner, size, details), **Menu size**, **Field of view**, **Text speed**, **Text size**, **Skip title screen**, **Game language**, **Menu language** (Chinese, Japanese and Korean drawn with Noto Sans CJK since 3.3.0), **Skip opening** |
 | **Controls** | **Disable camera centering**, **Invert camera X / Y**, **Camera speed**, **Stick dead zone**, **Rumble strength**, **Motion controls** (DualSense gyro on/off, X/Y sensitivity, invert, deadzone), **Button prompts**, **Layout preset & custom bindings** |
