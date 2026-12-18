@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -186,6 +187,18 @@ void gprof_collect(int slot) {
     }
 }
 
+namespace {
+std::mutex counts_mu;
+std::map<std::string, int64_t> counts;
+}
+void gprof_count(const char* what, uint64_t key) {
+    if (!gprof_on()) return;
+    char b[160];
+    snprintf(b, sizeof b, "%s, prog %016llx", what, (unsigned long long)key);
+    std::lock_guard lk(counts_mu);
+    counts[b]++;
+}
+
 void gprof_report(int frames) {
     if (!pool) return;
     acc_frames += frames;
@@ -244,6 +257,15 @@ void gprof_report(int frames) {
                  r.a.ns / std::max<int64_t>(r.a.n, 1) / 1e3, r.a.items / f, r.a.ns / std::max<int64_t>(r.a.items, 1) / 1e3,
                  r.name.c_str());
         }
+    }
+    {   // (PASSEND1)
+        std::lock_guard lk(counts_mu);
+        std::vector<std::pair<int64_t, std::string>> most;
+        for (const auto& [what, n] : counts) most.push_back({n, what});
+        std::sort(most.rbegin(), most.rend());
+        if (!most.empty()) logf("vk:   passes ended by a rule of the renderer's own (a frame, the 15 most):");
+        for (size_t i = 0; i < most.size() && i < 15; i++) logf("vk:   %7.1f x  %s", most[i].first / f, most[i].second.c_str());
+        counts.clear();
     }
     for (auto& t : totals) t.clear();
     active_ns[0] = active_ns[1] = sum_ns[0] = sum_ns[1] = 0;

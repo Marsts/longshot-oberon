@@ -248,6 +248,15 @@ struct UniformUpload {
 UniformUpload uniform_upload(uint64_t size);   // empty: no recording or no room; no history consumed
 /// Changes when a read binding remembered earlier must be looked up again (a pool left, a mirror was made, a new submission)
 uint64_t gpu_bind_stamp();
+// (2026-12-16, DREUSE1) For draws kept between frames. pool_generations: changes whenever a buffer found for a range may be another
+// one, or a pool's end (pools leaving, the host's table replaced). read_range: gpu_buffer_bind's read of a pool this thread found
+// before, without the lock (false: ask gpu_buffer_bind). pool_holding: the pool a binding is in, null when in none; good while
+// pool_generations stands. pool_use: marks it used by this submission, as each of its bindings does. With RX_VK_MIRROR off only
+bool memory_mirrors_on();
+uint64_t memory_pool_generations();
+bool memory_read_range(uint64_t gpu, uint64_t size, BufferRef* out);
+void* memory_pool_holding(VkBuffer buffer, uint64_t offset, uint64_t size);
+void memory_pool_use(void* pool);
 /// Around each submission's recording: mirrors wanted since the last one are made (begin), what the GPU wrote into
 /// mirrors goes back to guest memory (end, outside any pass, before the closing barrier)
 void memory_begin_submission();
@@ -714,6 +723,17 @@ struct ProfScopeHot {
         t.open--;
     }
 };
+/// (GRIDDIAG1) The last two light tables the draws' handle programs read (RX_VK_GRID_DIAG=1 only)
+inline std::atomic<uint64_t> light_table_at[2];
+inline bool light_table_diag() {
+    static const bool on = getenv("RX_VK_GRID_DIAG") && atoi(getenv("RX_VK_GRID_DIAG")) != 0;
+    return on;
+}
+inline void light_table_seen(uint64_t at) {
+    if (light_table_at[0].load(std::memory_order_relaxed) == at || light_table_at[1].load(std::memory_order_relaxed) == at) return;
+    light_table_at[1].store(light_table_at[0].load(std::memory_order_relaxed), std::memory_order_relaxed);
+    light_table_at[0].store(at, std::memory_order_relaxed);
+}
 } // namespace mkwvk
 #define PROF(phase) ::mkwvk::ProfScope prof_scope_##phase(::mkwvk::phase)
 #define PROF_HOT(phase) ::mkwvk::ProfScopeHot prof_scope_##phase(::mkwvk::phase)   // (the per-draw phases: sampled, above)

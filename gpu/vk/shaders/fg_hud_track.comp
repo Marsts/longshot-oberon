@@ -44,6 +44,7 @@ layout(push_constant) uniform P { ivec2 size; int mode; int flip; } pc;
 const int NX = 67, NY = 25, NC = NX * NY, MAXS = 64, MAXL = 8191, CNT = 8191, TABW = 8192;
 const int EDGE_N = NC + 2 + 49, EDGE_STILL = EDGE_N + 1;   // (HB7)
 const float TH = 2.0 / 255.0;
+const int APART = 2;   // (HB9, a bit of pc.flip)
 ivec2 grid() { return (pc.size + 7) / 8; }
 ivec2 coarse(int i) { return ivec2(-198 + 6 * (i % NX), -48 + 4 * (i / NX)); }
 bool hud_cur(ivec2 p) {
@@ -79,7 +80,7 @@ uint misfit(int cell, ivec2 d, out uint samples) {
             samples++;
             const ivec2 q = p - d;
             float m;
-            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pc.size))) m = 1.0;
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pc.size))) m = (pc.flip & APART) != 0 ? 0.12 : 1.0;
             else if (!hud_prev(q)) m = 0.5;
             else {
                 const vec3 a = abs(texelFetch(cur, p, 0).rgb - texelFetch(prev, q, 0).rgb);
@@ -88,6 +89,25 @@ uint misfit(int cell, ivec2 d, out uint samples) {
             e += uint(m * 64.0);
         }
     return e;
+}
+// (2026-12-16, HB9: the "Hey there, Mr. Hero." bubble at the left edge of the screen stepped at 30 and left bits of itself: as it came
+// under the item icons it touched them, the two were one piece, and a piece that half stands still is not moved. An icon is told by
+// what is under it: the scene moved there and the picture did not. A cell of such pixels is left out of every piece (it is drawn
+// as presented), so what touches it is a piece of its own. And a sample whose place in the frame before is off the screen says
+// little about a move: a bubble coming in over the edge has many, each one a whole misfit before)
+bool icon_cell(ivec2 c) {
+    int same = 0, other = 0;
+    for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 8; x++) {
+            const ivec2 p = c * 8 + ivec2(x, y);
+            if (any(greaterThanEqual(p, pc.size)) || !hud_cur(p)) continue;
+            const vec3 d = abs(texelFetch(cur, p, 0).rgb - texelFetch(prev, p, 0).rgb);
+            const vec3 s = abs(texelFetch(cur_scene, p, 0).rgb - texelFetch(prev_scene, p, 0).rgb);
+            const float picture = max(d.r, max(d.g, d.b)), scene = max(s.r, max(s.g, s.b));
+            if (picture <= 3.0 / 255.0 && scene > 8.0 / 255.0) same++;
+            else if (picture > 8.0 / 255.0) other++;
+        }
+    return same >= 6 && 2 * other <= same;
 }
 // (2026-12-03, HB7: 107.log + r2-judder.log, videos 14-27-57 and 18-03-38: the "Fire R2" button prompt at the bottom drawn 2-40 px
 // sideways on made frames, its dark see-through band with it. Over Link's moving sword, shield and the sky the band's pixels
@@ -127,7 +147,7 @@ bool stands_still(int slot) {
 // misses (m > 0.08) guarantees every integer displacement lies within <= 1 px of a coarse tap, while FINE/PICK stay
 // exact 1-px so accuracy is unchanged.
 float sample_err(vec3 cp, ivec2 q) {
-    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pc.size))) return 1.0;
+    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pc.size))) return (pc.flip & APART) != 0 ? 0.12 : 1.0;
     if (!hud_prev(q)) return 0.5;
     const vec3 a = abs(cp - texelFetch(prev, q, 0).rgb);
     return (a.r + a.g + a.b) / 3.0;
@@ -169,6 +189,7 @@ void main() {
                 const ivec2 p = id * 8 + ivec2(x, y);
                 if (all(lessThan(p, pc.size)) && hud_cur(p)) n++;
             }
+        if (n >= 6 && (pc.flip & APART) != 0 && icon_cell(id)) n = 0;   // (HB9)
         imageStore(lab_a, id, uvec4(n >= 6 ? uint(cell + 1) : 0u));
         imageStore(lab_b, id, uvec4(0u));
         return;
@@ -232,7 +253,7 @@ void main() {
         const uint m = misfit(int(e & 0xffffu), ivec2(0), n);
         if (m != 0u) imageAtomicAdd(err, ivec2(NC + 1, int(e >> 16)), m);
         if (n != 0u) imageAtomicAdd(err, ivec2(NC, int(e >> 16)), n);
-        if (pc.flip != 0) edge_still(int(e & 0xffffu), int(e >> 16));   // (HB7)
+        if ((pc.flip & 1) != 0) edge_still(int(e & 0xffffu), int(e >> 16));   // (HB7)
         return;
     }
     // (2026-12-02, HB3) COMPACT (single 8x8 workgroup): gather ONLY cells belonging to moving slots (e0 >= 0.03,

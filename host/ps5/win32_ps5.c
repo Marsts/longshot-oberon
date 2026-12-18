@@ -108,17 +108,20 @@ enum { U_RESERVED = 0, U_COMMITTED = 1 };
 static uint8_t *unit_state;                   /* GUEST_UNITS bytes, made with the reservation */
 static uint8_t *unit_ahead;                   /* (HOS_PS5_ZERO_SCAN) 1: backed by hos_ps5_commit_now, not by a touch */
 static int64_t *unit_phys;                    /* a committed unit's direct memory (for its decommit) */
-static uint8_t *unit_pinned;                  /* 1: once given to hos_ps5_commit_now (a GPU import, a file read's buffer) */
+static uint8_t *unit_pinned;                  /* how many hold it now: GPU imports, file calls under way (PIN1, below) */
 static uint8_t *cold_watch;                   /* (the cold meter's, below: units made inaccessible, not touched since) */
 static int64_t *free_units;                   /* direct memory of decommitted units, taken first by the next commits */
 static uint32_t *swap_slot;                   /* (the cold store, below: a reserved unit's contents in the swap file, slot + 1) */
-static int swap_restore(uint64_t u);          /* (window_lock held: the unit committed with its contents read back) */
+static uint32_t swap_restore(uint64_t u, uint64_t most);   /* (window_lock held: units from u on committed with their contents read back) */
+static uint32_t swap_ahead(uint64_t u);       /* (SWAPRUN1: how many a first touch reads back) */
+static void swap_ahead_got(uint64_t next);    /* (and where the next touch would go on from it) */
 static void swap_forget(uint64_t u);          /* (window_lock held: the game gave the unit back; its slot is free) */
 static size_t free_count, free_cap;
 static int window_reserved;
 static pthread_mutex_t window_lock = PTHREAD_MUTEX_INITIALIZER;
 static int64_t block_next, block_zeroed, block_end;   /* direct memory of the current block: [block_next, block_zeroed) pre-zeroed */
 static uint64_t committed_bytes;
+void hos_ps5_heap_trim_all(int now);   /* (heap_prof.c, BIGHEAP1: the platform heap's trim and the large blocks') */
 #define ZERO_SCRATCH_SIZE (16ULL << 20)
 #define ZERO_PREFETCH_STEP (4ULL << 20)
 static void *zero_scratch;
@@ -232,9 +235,12 @@ static int commit_units(uintptr_t lo, uintptr_t hi) {
     while (u < end) {
         if (unit_state[u] == U_COMMITTED) { u++; continue; }
         if (swap_slot && swap_slot[u]) {   /* (a unit the cold store wrote out: its own memory, its contents back) */
-            if (!swap_restore(u)) return 0;
-            commit_bytes += UNIT;
-            u++;
+            const int touch = end - u == 1;
+            const uint32_t back = swap_restore(u, touch ? swap_ahead(u) : end - u);   /* (SWAPRUN1: a first touch: those behind it too) */
+            if (!back) return 0;
+            if (touch) swap_ahead_got(u + back);
+            commit_bytes += back * UNIT;
+            u += back;
             continue;
         }
         uint64_t run = u;
@@ -292,7 +298,7 @@ static int commit_units_wait(uintptr_t lo, uintptr_t hi) {
         pthread_mutex_unlock(&window_lock);
         if (!tries) hos_ps5_mem_ran_out();   /* (the memory guard: the parachute back at once, the renderer told) */
 #ifdef PS5_HEAP_TRIM
-        if (!tries) ps5_heap_trim();
+        if (!tries) hos_ps5_heap_trim_all(1);
 #endif
         sceKernelUsleep(20000);
         pthread_mutex_lock(&window_lock);
@@ -456,18 +462,78 @@ int hos_ps5_unit_data(uintptr_t addr) {
     return swap_slot && __atomic_load_n(&swap_slot[u], __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 
-/* Guest pages backed now, whatever their size (the lazy rule above is for the runtime's own commits) */
-int hos_ps5_commit_now(void *addr, size_t size) {
+/* (2026-12-17, PIN1) A unit given to hos_ps5_commit_now is the GPU's (an import) or the kernel's (a file call's buffer), which reach
+   it without a fault: the zero reclaim and the cold store leave it alone. It was marked for the rest of the session: every buffer a
+   file was ever read into, every pool the GPU was ever shown. test23.log: of the cold store's 4 MiB chunks 62 % were passed over for
+   one at the start and 87 % at the end, it went from 80-330 MiB written out a minute to 0-4, and free memory from 1.5 GB to
+   630-900 MiB, where the renderer lets textures go and makes them again: the hitches and the low ground textures that came with
+   play time, while the imports alive were 1.3-1.6 GB of ~6 GB of game memory. Now a count of who holds it: a file call lets go when
+   it returns (hos_ps5_unpin), an import 10 s after it was freed (hos_ps5_unpin_later), which itself waits for the GPU. 255: for good.
+   HOS_PS5_PIN_COUNT=0: marked for good, and the cold store's lines, as before */
+static int pin_count = 1;
+static uint32_t *watch_after;   /* (the cold store's, below) */
+static volatile uint32_t store_now_s;
+static volatile int swap_waiters;   /* (threads waiting for a unit being written out: the write gives up) */
+static void pin_take(uint64_t u) {
+    uint8_t v = __atomic_load_n(&unit_pinned[u], __ATOMIC_RELAXED);
+    while (v != 255 && !__atomic_compare_exchange_n(&unit_pinned[u], &v, pin_count ? (uint8_t)(v + 1) : 255, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+}
+void hos_ps5_unpin(const void *addr, size_t size) {   /* (the same range as its hos_ps5_commit_now) */
+    const uintptr_t a = (uintptr_t)addr;
+    if (!pin_count || !size || !in_window(a, a + size) || !unit_pinned) return;
+    for (uint64_t u = (a - HOS_PS5_GUEST_LO) / UNIT; u < (a + size - HOS_PS5_GUEST_LO + UNIT - 1) / UNIT; u++) {
+        uint8_t v = __atomic_load_n(&unit_pinned[u], __ATOMIC_RELAXED);
+        if (v == 1 && watch_after) __atomic_store_n(&watch_after[u], store_now_s + 20, __ATOMIC_RELAXED);   /* (used a moment ago) */
+        while (v && v != 255 && !__atomic_compare_exchange_n(&unit_pinned[u], &v, (uint8_t)(v - 1), 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+    }
+}
+static struct { uintptr_t a; size_t n; double at; } *unpin_q;   /* (oldest first) */
+static size_t unpin_n, unpin_cap;
+static pthread_mutex_t unpin_lock = PTHREAD_MUTEX_INITIALIZER;
+static double now_ms(void);
+void hos_ps5_unpin_later(const void *addr, size_t size) {
+    if (!pin_count || !size) return;
+    pthread_mutex_lock(&unpin_lock);
+    if (unpin_n == unpin_cap) {
+        const size_t cap = unpin_cap ? unpin_cap * 2 : 1024;
+        void *grown = realloc(unpin_q, cap * sizeof *unpin_q);
+        if (grown) unpin_q = grown, unpin_cap = cap;
+    }
+    if (unpin_n < unpin_cap) unpin_q[unpin_n].a = (uintptr_t)addr, unpin_q[unpin_n].n = size, unpin_q[unpin_n].at = now_ms(), unpin_n++;
+    pthread_mutex_unlock(&unpin_lock);   /* (no room for it: held for good) */
+}
+static void unpin_due(void) {   /* (the cold store's and the zero reclaim's threads) */
+    pthread_mutex_lock(&unpin_lock);
+    const double t = now_ms();
+    size_t k = 0;
+    while (k < unpin_n && t - unpin_q[k].at >= 10000.0) hos_ps5_unpin((const void *)unpin_q[k].a, unpin_q[k].n), k++;
+    if (k) memmove(unpin_q, unpin_q + k, (unpin_n - k) * sizeof *unpin_q), unpin_n -= k;
+    pthread_mutex_unlock(&unpin_lock);
+}
+
+/* Guest pages backed now, whatever their size (the lazy rule above is for the runtime's own commits), and held until hos_ps5_unpin.
+   over: the caller writes all of it, so what the cold store has of its whole units is not read back first */
+void hos_ps5_cold_open(const void *at, size_t size);
+static int commit_held(void *addr, size_t size, int over) {
     const uintptr_t a = (uintptr_t)addr;
     if (!size || !in_window(a, a + size)) return 1;
+    if (over && swap_slot && pin_count) {
+        pthread_mutex_lock(&window_lock);
+        for (uint64_t u = (a - HOS_PS5_GUEST_LO + UNIT - 1) / UNIT; u < (a + size - HOS_PS5_GUEST_LO) / UNIT; u++)
+            if (swap_slot[u] && unit_state[u] != U_COMMITTED) swap_forget(u);
+        pthread_mutex_unlock(&window_lock);
+    }
+    hos_ps5_cold_open(addr, size);   /* (COLDRUN1: a GPU import's 32 units in one call; the loop below finds them open) */
     pthread_mutex_lock(&window_lock);
-    if (window_reserved && unit_pinned)   /* (the zero reclaim leaves these alone for good: the GPU or the kernel writes them) */
+    if (window_reserved && unit_pinned)   /* (the zero reclaim and the cold store leave these alone: the GPU or the kernel reaches them) */
         for (uint64_t u = (a - HOS_PS5_GUEST_LO) / UNIT; u < (a + size - HOS_PS5_GUEST_LO + UNIT - 1) / UNIT; u++) {
-            unit_pinned[u] = 1;
+            pin_take(u);
             /* (the cold store writing it out (2): it finishes or gives up without the window's lock, which it needs) */
             while (cold_watch && __atomic_load_n(&cold_watch[u], __ATOMIC_ACQUIRE) == 2) {
                 pthread_mutex_unlock(&window_lock);
-                sceKernelUsleep(500);
+                __atomic_fetch_add(&swap_waiters, 1, __ATOMIC_ACQ_REL);
+                sceKernelUsleep(100);
+                __atomic_fetch_sub(&swap_waiters, 1, __ATOMIC_ACQ_REL);
                 pthread_mutex_lock(&window_lock);
             }
             if (cold_watch && cold_watch[u]) hos_ps5_cold_touch(HOS_PS5_GUEST_LO + u * UNIT);   /* (its access back first) */
@@ -478,6 +544,24 @@ int hos_ps5_commit_now(void *addr, size_t size) {
     const int ok = window_reserved && commit_units_wait(a & ~(uintptr_t)(UNIT - 1), a + size);
     pthread_mutex_unlock(&window_lock);
     return ok;
+}
+int hos_ps5_commit_now(void *addr, size_t size) { return commit_held(addr, size, 0); }
+int hos_ps5_commit_over(void *addr, size_t size) { return commit_held(addr, size, 1); }
+
+/* (2026-12-17, GRANT1) RADV's import of host memory is one mprotect of the whole range to CPU and GPU read-write
+   (radv_ps5_memory_grant_gpu), 0.09 ms a MiB on the replay thread: 22 ms for one import in test23.log, 634 ms for 1,421 of them. A
+   committed guest unit is mapped so from the start (commit_units), so for a range of those there is nothing to do; it also took
+   away a page protection the runtime had set. The driver's call comes here (ps5/tools/link.py and link.sh: --wrap) */
+_Bool __real_radv_ps5_memory_grant_gpu(void *address, uint64_t bytes);
+_Bool __wrap_radv_ps5_memory_grant_gpu(void *address, uint64_t bytes) {
+    const uintptr_t a = (uintptr_t)address;
+    if (pin_count && bytes && window_reserved && in_window(a, a + bytes)) {
+        uint64_t u = (a - HOS_PS5_GUEST_LO) / UNIT;
+        const uint64_t end = (a + bytes - HOS_PS5_GUEST_LO + UNIT - 1) / UNIT;
+        while (u < end && __atomic_load_n(&unit_state[u], __ATOMIC_ACQUIRE) == U_COMMITTED) u++;
+        if (u == end) return 1;
+    }
+    return __real_radv_ps5_memory_grant_gpu(address, bytes);
 }
 
 BOOL VirtualFree(void *addr, SIZE_T size, DWORD type) {
@@ -842,7 +926,7 @@ static void *heap_trim_loop(void *unused) {
     (void)unused;
     for (;;) {
         sceKernelUsleep(10000000);
-        ps5_heap_trim();
+        hos_ps5_heap_trim_all(0);
     }
     return NULL;
 }
@@ -1334,6 +1418,7 @@ static uint64_t direct_room_now(uint64_t *pieces) {
     return (uint64_t)total - held;
 }
 /* The same for the renderer, which asks at every texture it makes (gpu/vk/vk_texture.cpp): counted at most every 50 ms. */
+uint64_t hos_ps5_guest_committed(void) { return __atomic_load_n(&committed_bytes, __ATOMIC_RELAXED); }
 uint64_t hos_ps5_direct_room(void) {
     static int64_t at;
     static uint64_t room;
@@ -1626,7 +1711,7 @@ static void *mem_guard(void *unused) {
             hos_ps5_reclaim_ask();
             nup_romfs_release();   /* (the unpacked game files kept for reuse: host/ps5/nup_romfs.c) */
 #ifdef PS5_HEAP_TRIM
-            ps5_heap_trim();       /* (the heap's free segments back now, not at its next 10 s trim) */
+            hos_ps5_heap_trim_all(1);       /* (the heap's free segments back now, not at its next 10 s trim) */
 #endif
         }
         if (em != was_emergency || (em && t - last_log > 10000)) {
@@ -1763,15 +1848,32 @@ static void *zero_reclaim(void *unused) {
     (void)unused;
     const char *e = getenv("HOS_PS5_ZERO_RECLAIM_SEC");
     const int every = e && atoi(e) > 0 ? atoi(e) : 20;
-    uint64_t total = 0;
+    /* (ZBACK1, 2026-12-16) test.log: 40 passes in a row read 3.3 GB each, 1.26 s of a core and of the memory's bandwidth every 20 s,
+       for 0 to 3 MiB back. After three passes in a row under 4 MiB the wait doubles, up to HOS_PS5_ZERO_RECLAIM_MAX_SEC (160); it is
+       20 s again once the game's memory changed by 64 MiB (an area's load), a pass gave 4 MiB, or the memory guard asks.
+       HOS_PS5_ZERO_RECLAIM_MAX_SEC=20: every 20 s, as before */
+    const char *em = getenv("HOS_PS5_ZERO_RECLAIM_MAX_SEC");
+    const int most = em && atoi(em) > 0 ? atoi(em) : 160;
+    int wait = every, poor = 0;
+    uint64_t total = 0, had = 0;
     for (;;) {
-        for (int i = 0; i < every * 10 && !__atomic_load_n(&reclaim_asked, __ATOMIC_ACQUIRE); i++) sceKernelUsleep(100000);
+        for (int i = 0; i < wait * 10 && !__atomic_load_n(&reclaim_asked, __ATOMIC_ACQUIRE); i++) {
+            sceKernelUsleep(100000);
+            if (i % 20 == 0) unpin_due();   /* (PIN1) */
+            if (wait > every && i >= every * 10) {
+                const uint64_t now = __atomic_load_n(&committed_bytes, __ATOMIC_RELAXED);
+                if ((now > had ? now - had : had - now) >= (64ull << 20)) { wait = every, poor = 0; break; }
+            }
+        }
         const int asked = __atomic_exchange_n(&reclaim_asked, 0, __ATOMIC_ACQ_REL);
         if (!window_reserved || !unit_pinned) continue;
         const double t0 = now_ms();
         uint64_t looked = 0;
         const uint64_t freed = reclaim_pass(&looked);
         total += freed;
+        had = __atomic_load_n(&committed_bytes, __ATOMIC_RELAXED);
+        if (freed >= (4ull << 20) || asked) wait = every, poor = 0;
+        else if (++poor >= 3 && wait < most) wait = wait * 2 < most ? wait * 2 : most;
         if (freed || asked)
             hos_ps5_klog_now("[ps5] zero reclaim: %llu MiB given back of %llu MiB looked at in %.0f ms%s (%llu MiB in all)",
                              (unsigned long long)(freed >> 20), (unsigned long long)(looked * UNIT >> 20), now_ms() - t0,
@@ -1801,6 +1903,55 @@ void hos_ps5_zero_reclaim_start(void) {
 #define COLD_MAX 8192
 static struct { uint32_t unit; float since; } cold_sample[COLD_MAX];
 static int cold_n;
+/* (2026-12-17, COLDRUN1) A watched unit's first touch is a signal and an mprotect, about 35 us, for each 64 KiB. The texture files a
+   camera turn reads again are just what the cold store watches: the field's ground set (three textures, 40 MB, 640 units) took 25-28 ms
+   to copy in test6, test10, test21 and test22 while watched, and 3.4 ms when not. Two changes:
+   - hos_ps5_cold_open: a reader that knows its range (a texture's upload) gets it all back first, one mprotect for each stretch;
+   - a fault that follows on from the one before it (a copy, read from the low end up) opens 2, 4, 8, then 16 units at a time.
+   Anything else is still given back a unit at a time, so what the store learns of the game's own use is as before.
+   A unit not itself touched is taken only when watch_since says its watching is complete (swap_watch sets the mark, makes the unit
+   inaccessible, then notes the time): taken between the two it would be left inaccessible with no mark. HOS_PS5_COLD_RUN=0: as before */
+static uint32_t *watch_since;
+static int cold_run = 1;
+static uint64_t cold_faults, cold_opened;
+static struct { uint64_t next1; uint32_t len; } cold_seq[16];   /* (next1: the unit a run would go on with, + 1) */
+static uint32_t cold_seq_at;
+static int cold_claim(uint64_t u) {
+    uint8_t one = 1;
+    if (u >= GUEST_UNITS || __atomic_load_n(&cold_watch[u], __ATOMIC_ACQUIRE) != 1 || !__atomic_load_n(&watch_since[u], __ATOMIC_ACQUIRE))
+        return 0;
+    return __atomic_compare_exchange_n(&cold_watch[u], &one, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static void cold_access(uint64_t u, uint64_t n) {
+    const int rw = PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | GPU_RW;
+    if (sceKernelMprotect((void *)(HOS_PS5_GUEST_LO + u * UNIT), n * UNIT, rw) == 0 || n == 1) return;
+    for (uint64_t k = 0; k < n; k++)   /* (one of them given back by the game meanwhile: the others on their own) */
+        sceKernelMprotect((void *)(HOS_PS5_GUEST_LO + (u + k) * UNIT), UNIT, rw);
+}
+void hos_ps5_cold_open(const void *at, size_t size) {
+    const uintptr_t a = (uintptr_t)at;
+    if (!cold_run || !cold_watch || !watch_since || !size || !in_window(a, a + size)) return;
+    const uint64_t end = (a + size - HOS_PS5_GUEST_LO + UNIT - 1) / UNIT;
+    for (uint64_t u = (a - HOS_PS5_GUEST_LO) / UNIT; u < end; u++) {
+        if (!cold_claim(u)) continue;
+        uint64_t n = 1;
+        while (u + n < end && cold_claim(u + n)) n++;
+        cold_access(u, n);
+        __atomic_fetch_add(&cold_opened, n, __ATOMIC_RELAXED);
+        u += n;   /* (the one after the stretch was looked at) */
+    }
+    /* (SWAPRUN1: and what of it was written out, read back in stretches, the window's lock let go between them) */
+    if (!swap_slot || !pin_count) return;
+    for (uint64_t u = (a - HOS_PS5_GUEST_LO) / UNIT; u < end;) {
+        if (!__atomic_load_n(&swap_slot[u], __ATOMIC_ACQUIRE)) { u++; continue; }
+        uint64_t n = 1;
+        while (u + n < end && n < 32 && __atomic_load_n(&swap_slot[u + n], __ATOMIC_ACQUIRE)) n++;
+        pthread_mutex_lock(&window_lock);
+        commit_units_wait(HOS_PS5_GUEST_LO + u * UNIT, HOS_PS5_GUEST_LO + (u + n) * UNIT);
+        pthread_mutex_unlock(&window_lock);
+        u += n;
+    }
+}
 int hos_ps5_cold_touch(uintptr_t a) {
     if (!cold_watch || !in_window(a, a + 1)) return 0;
     const uint64_t u = (a - HOS_PS5_GUEST_LO) / UNIT;
@@ -1809,12 +1960,32 @@ int hos_ps5_cold_touch(uintptr_t a) {
         if (!v) return 0;
         if (v == 2) {   /* (the cold store is writing it out, read-only meanwhile: a write waits, then is tried again: the unit
                            is either back as it was or written out, and then its next touch reads it back) */
-            while (__atomic_load_n(&cold_watch[u], __ATOMIC_ACQUIRE) == 2) sceKernelUsleep(200);
+            __atomic_fetch_add(&swap_waiters, 1, __ATOMIC_ACQ_REL);   /* (PIN1: and the write is given up for it) */
+            while (__atomic_load_n(&cold_watch[u], __ATOMIC_ACQUIRE) == 2) sceKernelUsleep(100);
+            __atomic_fetch_sub(&swap_waiters, 1, __ATOMIC_ACQ_REL);
             return 1;
         }
         if (__atomic_compare_exchange_n(&cold_watch[u], &v, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
     }
-    sceKernelMprotect((void *)(HOS_PS5_GUEST_LO + u * UNIT), UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | GPU_RW);
+    uint64_t n = 1;
+    if (cold_run && watch_since) {   /* (COLDRUN1) */
+        uint32_t len = 1, slot = 16;
+        for (uint32_t i = 0; i < 16; i++) {
+            const uint64_t next1 = __atomic_load_n(&cold_seq[i].next1, __ATOMIC_RELAXED);
+            if (next1 && u + 1 >= next1 && u + 1 < next1 + 4) {   /* (up to three units between them were open already) */
+                const uint32_t had = __atomic_load_n(&cold_seq[i].len, __ATOMIC_RELAXED);
+                len = had >= 8 ? 16 : had < 1 ? 2 : had * 2, slot = i;
+                break;
+            }
+        }
+        if (slot == 16) slot = __atomic_fetch_add(&cold_seq_at, 1, __ATOMIC_RELAXED) % 16;
+        while (n < len && cold_claim(u + n)) n++;
+        __atomic_store_n(&cold_seq[slot].len, len, __ATOMIC_RELAXED);
+        __atomic_store_n(&cold_seq[slot].next1, u + n + 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&cold_faults, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&cold_opened, n, __ATOMIC_RELAXED);
+    }
+    cold_access(u, n);
     return 1;
 }
 static void *cold_meter(void *unused) {
@@ -1923,7 +2094,7 @@ void hos_ps5_cold_meter_start(void) {
 #define EXT_UNITS 64u   /* (klog_12: a chunk of direct memory is given back whole, CHUNK_UNITS = EXT_UNITS: 4 MiB) */
 static int swap_on, swap_fd = -1;
 static uint8_t *swap_back;                 /* (times a watched unit came back, for its rest) */
-static uint32_t *watch_since, *watch_after;   /* (seconds of the store's clock: watched since, not watched again before) */
+/* (watch_after, watch_since, above: seconds of the store's clock: not watched again before, watched since) */
 static uint16_t *ext_refs;                 /* (units an extent holds) */
 static uint32_t *ext_free, ext_free_n, ext_next, ext_max;
 static void *swap_scratch;
@@ -1941,50 +2112,106 @@ static void swap_forget(uint64_t u) {
     ext_put(slot / EXT_UNITS);
     pthread_mutex_unlock(&ext_lock);
 }
-static void scratch_reserve(void) {
+static void scratch_reserve(uint32_t units) {
     void *at = swap_scratch;
-    if (sceKernelReserveVirtualRange(&at, UNIT, PS5_KERNEL_MAP_FIXED, UNIT) != 0 || at != swap_scratch) {
-        sceKernelMunmap(swap_scratch, UNIT);
+    if (sceKernelReserveVirtualRange(&at, units * UNIT, PS5_KERNEL_MAP_FIXED, UNIT) != 0 || at != swap_scratch) {
+        sceKernelMunmap(swap_scratch, units * UNIT);
         at = swap_scratch;
-        sceKernelReserveVirtualRange(&at, UNIT, PS5_KERNEL_MAP_FIXED, UNIT);
+        sceKernelReserveVirtualRange(&at, units * UNIT, PS5_KERNEL_MAP_FIXED, UNIT);
     }
 }
-static int swap_restore(uint64_t u) {
-    uint64_t got = 0;
-    int64_t phys;
-    if (free_count) phys = free_units[--free_count], got = UNIT;
-    else phys = direct_take(UNIT, &got);
-    if (phys < 0) return 0;
-    const double t0 = now_ms();
-    void *at = swap_scratch;
-    if (sceKernelMapDirectMemory(&at, UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE, PS5_KERNEL_MAP_FIXED, phys, UNIT) ||
-        at != swap_scratch) {
-        if (free_count < free_cap) free_units[free_count++] = phys;   /* (else that unit's memory is lost to the game) */
-        hos_ps5_klog_now("[ps5] cold store: a unit's memory could not be mapped to read it back");
-        return 0;
-    }
+static void swap_keep(int64_t phys);
+static int zero_phys(int64_t phys, uint64_t len);
+/* (2026-12-17, SWAPRUN1) Read back in runs. test23.log: 627 MiB came back a 64 KiB unit at a time, 0.48 ms each (20 at worst), under
+   the window's lock: 8 ms a MiB, on the game's thread or the upload that wanted it. Now as many as lie one after another in the
+   file, up to 2 MiB in one read (a chunk is written in address order for that); a first touch takes 4, and where touches go on from
+   one another 8, 16, 32 */
+#define SCRATCH_UNITS 32u
+static struct { uint64_t next; uint32_t len; } swap_seq[8];   /* (window_lock held) */
+static uint32_t swap_seq_at, swap_seq_last;
+static uint32_t swap_ahead(uint64_t u) {
+    if (!pin_count) return 1;
+    uint32_t len = 4, slot = 8;
+    for (uint32_t i = 0; i < 8; i++)
+        if (swap_seq[i].next && u >= swap_seq[i].next && u < swap_seq[i].next + 4) {
+            len = swap_seq[i].len * 2 > SCRATCH_UNITS ? SCRATCH_UNITS : swap_seq[i].len * 2, slot = i;
+            break;
+        }
+    if (slot == 8) slot = swap_seq_at++ % 8;
+    swap_seq[slot].len = len, swap_seq[slot].next = u + 1, swap_seq_last = slot;   /* (commit_units: how far it got) */
+    return len;
+}
+static void swap_ahead_got(uint64_t next) { swap_seq[swap_seq_last].next = next; }
+static uint64_t swap_in_calls;
+/* Units from u on (written out, at most `most`) committed with their contents, as many as follow on in the file. How many; 0: no memory */
+static uint32_t swap_restore(uint64_t u, uint64_t most) {
     const uint32_t slot = swap_slot[u] - 1;
-    if (pread(swap_fd, swap_scratch, UNIT, (off_t)slot * UNIT) != (ssize_t)UNIT) {
-        memset(swap_scratch, 0, UNIT);
-        if (swap_read_failed++ < 8) hos_ps5_klog_now("[ps5] cold store: slot %u NOT read back (errno %d): the unit reads as zero", slot, errno);
+    uint32_t n = 1;
+    if (most > SCRATCH_UNITS) most = SCRATCH_UNITS;
+    if (!pin_count) most = 1;
+    while (n < most && u + n < GUEST_UNITS && unit_state[u + n] != U_COMMITTED && swap_slot[u + n] == slot + n + 1) n++;
+    const double t0 = now_ms();
+    struct { int64_t phys; uint32_t units; } piece[SCRATCH_UNITS];
+    uint32_t pieces = 0, have = 0;
+    while (have < n) {   /* (their memory, in as few pieces as there are, side by side at the scratch address) */
+        uint64_t got = 0;
+        int64_t phys;
+        if (free_count) {
+            uint64_t k = 1;
+            while (k < n - have && k < free_count && free_units[free_count - 1 - k] == free_units[free_count - k] - (int64_t)UNIT) k++;
+            free_count -= k;
+            phys = free_units[free_count], got = k * UNIT;
+        } else phys = direct_take((uint64_t)(n - have) * UNIT, &got);
+        if (phys < 0) break;
+        void *const to = (uint8_t *)swap_scratch + (size_t)have * UNIT;
+        void *at = to;
+        if (sceKernelMapDirectMemory(&at, got, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE, PS5_KERNEL_MAP_FIXED, phys, UNIT) ||
+            at != to) {
+            for (uint64_t k = got / UNIT; k-- > 0;) swap_keep(phys + (int64_t)(k * UNIT));
+            hos_ps5_klog_now("[ps5] cold store: memory could not be mapped to read %u units back", n);
+            break;
+        }
+        piece[pieces].phys = phys, piece[pieces++].units = (uint32_t)(got / UNIT);
+        have += (uint32_t)(got / UNIT);
     }
-    scratch_reserve();
-    void *want = (void *)(HOS_PS5_GUEST_LO + u * UNIT);
-    at = want;
-    if (sceKernelMapDirectMemory(&at, UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | GPU_RW, PS5_KERNEL_MAP_FIXED, phys,
-                                 UNIT) || at != want) {
-        hos_ps5_klog_now("[ps5] cold store: unit %#llx could not be mapped back", (unsigned long long)(uintptr_t)want);
-        return 0;
+    if (!have) return 0;
+    n = have;
+    size_t done = 0;
+    while (done < (size_t)n * UNIT) {
+        const ssize_t r = pread(swap_fd, (uint8_t *)swap_scratch + done, (size_t)n * UNIT - done, (off_t)slot * UNIT + (off_t)done);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        done += (size_t)r;
     }
-    swap_forget(u);
-    unit_phys[u] = phys;
-    __atomic_store_n(&unit_state[u], U_COMMITTED, __ATOMIC_RELEASE);
-    committed_bytes += UNIT;
-    swap_in_n++;
+    if (done < (size_t)n * UNIT) {
+        memset((uint8_t *)swap_scratch + done, 0, (size_t)n * UNIT - done);
+        if (swap_read_failed++ < 8)
+            hos_ps5_klog_now("[ps5] cold store: slots %u+%u NOT read back past %llu bytes (errno %d): they read as zero", slot, n,
+                             (unsigned long long)done, errno);
+    }
+    scratch_reserve(n);
+    uint64_t at_u = u;
+    for (uint32_t i = 0; i < pieces; at_u += piece[i].units, i++) {
+        void *const want = (void *)(HOS_PS5_GUEST_LO + at_u * UNIT);
+        void *at = want;
+        if (sceKernelMapDirectMemory(&at, piece[i].units * UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | GPU_RW,
+                                     PS5_KERNEL_MAP_FIXED, piece[i].phys, UNIT) || at != want) {
+            hos_ps5_klog_now("[ps5] cold store: unit %#llx could not be mapped back", (unsigned long long)(uintptr_t)want);
+            return (uint32_t)(at_u - u);
+        }
+        for (uint32_t k = 0; k < piece[i].units; k++) {
+            swap_forget(at_u + k);
+            unit_phys[at_u + k] = piece[i].phys + (int64_t)(k * UNIT);
+            if (watch_after) __atomic_store_n(&watch_after[at_u + k], store_now_s + 60, __ATOMIC_RELAXED);
+            __atomic_store_n(&unit_state[at_u + k], U_COMMITTED, __ATOMIC_RELEASE);
+        }
+        committed_bytes += piece[i].units * UNIT;
+    }
+    swap_in_n += n, swap_in_calls++;
     const double ms = now_ms() - t0;
     swap_in_ms += ms;
     if (ms > swap_in_worst) swap_in_worst = ms;
-    return 1;
+    return n;
 }
 
 /* one round of watching: up to `budget` units made inaccessible from the cursor on (window_lock held) */
@@ -2002,6 +2229,11 @@ static int swap_yield_on(void) {
     if (v < 0) { const char *e = getenv("HOS_PS5_SWAP_YIELD"); v = !(e && *e == '0'); }
     return v;
 }
+static int cmp_u64(const void *a, const void *b) {
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+static uint64_t swap_zero_n, swap_gave_up;
 static double swap_hold_watch_max, swap_hold_sort_max;   /* (ms: the longest single hold of the window's lock, since the report) */
 static void swap_watch(uint32_t now_s, uint64_t *cursor, uint64_t budget) {
     const int yield = swap_yield_on();
@@ -2034,7 +2266,7 @@ static void swap_watch(uint32_t now_s, uint64_t *cursor, uint64_t budget) {
             continue;
         __atomic_store_n(&cold_watch[u], 1, __ATOMIC_RELEASE);
         if (sceKernelMprotect(at, UNIT, GPU_RW) != 0) { __atomic_store_n(&cold_watch[u], 0, __ATOMIC_RELEASE); continue; }
-        watch_since[u] = now_s ? now_s : 1;
+        __atomic_store_n(&watch_since[u], now_s ? now_s : 1, __ATOMIC_RELEASE);   /* (after the unit was made inaccessible: cold_claim) */
         swap_watch_n++;
         budget--;
         work += 128;   /* (2026-11-23: two system calls a unit made inaccessible: 32 of them a hold) */
@@ -2187,7 +2419,7 @@ static int swap_move(uint64_t u, int64_t avoid, int64_t csize) {
         ok = sceKernelMapDirectMemory(&s2, UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE, PS5_KERNEL_MAP_FIXED, phys, UNIT) == 0 &&
              s2 == swap_scratch;
         if (ok) dirtied = 1, memcpy(swap_scratch, at, UNIT);
-        scratch_reserve();
+        scratch_reserve(1);
     }
     if (ok) {   /* (the copy mapped over the unit: no moment unmapped, MAP_FIXED replaces the old mapping) */
         void *w = at;
@@ -2211,8 +2443,9 @@ static int swap_move(uint64_t u, int64_t avoid, int64_t csize) {
    return. The pass's list may have gone stale while an earlier chunk was written: every unit is checked again here */
 static int swap_chunk(size_t best, uint32_t now_s, uint32_t age, uint8_t *staging) {
     uint64_t pick[CHUNK_UNITS];
+    uint8_t at_slot[CHUNK_UNITS];   /* (its place in the extent; 255: all zeros, nothing written: its next touch backs a zeroed unit) */
     int64_t removed[CHUNK_UNITS];   /* (the chunk's kept units, off the kept list while it is written out) */
-    uint32_t n = 0, nremoved = 0;
+    uint32_t n = 0, nw = 0, nremoved = 0;
     int64_t chunk = -1;
     const int64_t csize = (int64_t)CHUNK_UNITS * (int64_t)UNIT;
     {   /* (still all of it ours: each 64 KiB of the chunk mapped by one of the listed units, or kept. Else part of it went to a
@@ -2275,9 +2508,13 @@ static int swap_chunk(size_t best, uint32_t now_s, uint32_t age, uint8_t *stagin
             }
             free_count = out;
             chunk = c;
+            qsort(took, taken, sizeof *took, cmp_u64);   /* (SWAPRUN1: in address order, so that a run of them is read back at once) */
             for (uint32_t i = 0; i < taken; i++) {
+                const void *src = (void *)(HOS_PS5_GUEST_LO + took[i] * UNIT);
                 pick[i] = took[i];
-                memcpy(staging + (size_t)i * UNIT, (void *)(HOS_PS5_GUEST_LO + took[i] * UNIT), UNIT);
+                if (pin_count && unit_all_zero(src)) { at_slot[i] = 255; continue; }
+                at_slot[i] = (uint8_t)nw;
+                memcpy(staging + (size_t)nw++ * UNIT, src, UNIT);
             }
             n = taken;
         }
@@ -2285,16 +2522,22 @@ static int swap_chunk(size_t best, uint32_t now_s, uint32_t age, uint8_t *stagin
     pthread_mutex_unlock(&window_lock);
     if (chunk < 0) return 0;
     uint32_t e = UINT32_MAX;
-    int wrote = 1;
-    if (n) {
+    int wrote = 1, gave_up = 0;
+    if (nw) {
         pthread_mutex_lock(&ext_lock);
         if (ext_free_n) e = ext_free[--ext_free_n];
         else if (ext_next < ext_max) e = ext_next++;
         pthread_mutex_unlock(&ext_lock);
         /* (the file's write, without the window's lock: the units stay readable, a write to one waits in hos_ps5_cold_touch) */
-        wrote = e != UINT32_MAX &&
-                pwrite(swap_fd, staging, (size_t)n * UNIT, (off_t)e * EXT_UNITS * UNIT) == (ssize_t)((size_t)n * UNIT);
-        if (e != UINT32_MAX && !wrote) hos_ps5_klog_now("[ps5] cold store: the file's write failed (errno %d): the units stay in memory", errno);
+        wrote = e != UINT32_MAX;
+        for (size_t at = 0, all = (size_t)nw * UNIT; wrote && at < all;) {   /* (in pieces: given up for a thread that wants one of them) */
+            const size_t k = !pin_count || all - at < (512u << 10) ? all - at : (512u << 10);
+            wrote = pwrite(swap_fd, staging + at, k, (off_t)e * EXT_UNITS * UNIT + (off_t)at) == (ssize_t)k;
+            at += k;
+            if (wrote && pin_count && at < all && __atomic_load_n(&swap_waiters, __ATOMIC_ACQUIRE)) wrote = 0, gave_up = 1, swap_gave_up++;
+        }
+        if (e != UINT32_MAX && !wrote && !gave_up)
+            hos_ps5_klog_now("[ps5] cold store: the file's write failed (errno %d): the units stay in memory", errno);
     }
     pthread_mutex_lock(&window_lock);
     /* (all of the chunk's taken units still as taken, and no unit of ours newly in the chunk, or none of it goes) */
@@ -2323,11 +2566,11 @@ static int swap_chunk(size_t best, uint32_t now_s, uint32_t age, uint8_t *stagin
         if (sceKernelMunmap(place, UNIT) != 0 || sceKernelReserveVirtualRange(&place, UNIT, PS5_KERNEL_MAP_FIXED, UNIT) != 0 ||
             place != at)
             hos_ps5_klog_now("[ps5] cold store: %#llx could not be reserved again", (unsigned long long)(uintptr_t)at);
-        swap_slot[u] = e * EXT_UNITS + i + 1;
+        if (at_slot[i] != 255) swap_slot[u] = e * EXT_UNITS + at_slot[i] + 1, held++;
+        else swap_zero_n++;
         __atomic_store_n(&unit_state[u], U_RESERVED, __ATOMIC_RELEASE);
         committed_bytes -= UNIT;
         watch_since[u] = 0;
-        held++;
         reclaim_note((uintptr_t)at);
         __atomic_store_n(&cold_watch[u], 0, __ATOMIC_RELEASE);   /* (a write that waited is tried again: it reads the unit back) */
     }
@@ -2454,7 +2697,11 @@ static void *cold_store(void *unused) {
     uint8_t *staging = malloc((size_t)EXT_UNITS * UNIT);
     if (!staging) return NULL;
     uint64_t watch_cursor = 0, write_cursor = 0, last_in = 0;
-    uint32_t quiet_until = 0;
+    uint32_t quiet_until = 0, none_until = 0;
+    /* (2026-12-17, PIN1) With the game's files and the GPU's old pools no longer held for good there is enough that is cold to keep
+       memory free before it runs short, so it begins early and slowly: from want + 768 MiB (1,792) down, memory untouched for seven
+       minutes, two chunks a second at most; the lines below are as they were. Watching begins at want + 1,536 (2,560) for that */
+    const uint64_t early = pin_count ? want + (768ULL << 20) : want, watch_line = pin_count ? want + (1536ULL << 20) : want + (512ULL << 20);
     const double t0 = now_ms();
     double next_report = t0 + 60000;
     for (;;) {
@@ -2462,7 +2709,9 @@ static void *cold_store(void *unused) {
         if (!window_reserved || !unit_pinned) continue;
         const uint32_t now_s = (uint32_t)((now_ms() - t0) / 1000) + 1;
         const uint64_t room = direct_room_now(NULL);
-        if (room < want + (512ULL << 20)) {   /* (watching costs a fault per unit touched: only when nearing the swap aim) */
+        store_now_s = now_s;
+        unpin_due();
+        if (room < watch_line) {   /* (watching costs a fault per unit touched: only when nearing the swap aim) */
             pthread_mutex_lock(&window_lock);
             swap_watch(now_s, &watch_cursor, rate);
             pthread_mutex_unlock(&window_lock);
@@ -2475,14 +2724,24 @@ static void *cold_store(void *unused) {
         const int em = hos_ps5_mem_emergency();
         const int below_reserve = room < tex_reserve;
         const int in_band = room < tex_reserve + (256ULL << 20);
+        const int easy = pin_count && room >= want + (256ULL << 20);   /* (PIN1: early) */
         const uint32_t a = (em || below_reserve) ? (age >= 30 ? age / 3 : 10)
-                         : in_band ? (age >= 20 ? age / 2 : 10) : age;
+                         : in_band ? (age >= 20 ? age / 2 : 10) : easy ? age * 7 / 3 : age;
         const int batches = em ? 4 : below_reserve ? 2 : 1;
-        const int chunks_per_batch = (em || below_reserve) ? 8 : 4;
+        int chunks_per_batch = (em || below_reserve) ? 8 : easy ? 2 : 4;
         if (swap_in_n != last_in) last_in = swap_in_n, quiet_until = now_s + 3;
-        if (now_s >= quiet_until || em)
-            for (int b = 0; b < batches && room < want; b++)   /* (a pass sorts every unit under the window's lock: ~10 ms) */
-                if (!swap_write(now_s, a, staging, &write_cursor, chunks_per_batch)) break;
+        /* (PIN1: while units come back, one chunk a second where memory is under the aim, rather than none: the writes are in pieces
+           now and stop for who waits) */
+        const int quiet = now_s < quiet_until && !em;
+        if (quiet) chunks_per_batch = 1;
+        if ((!quiet || (pin_count && room < want)) && (now_s >= none_until || em))
+            for (int b = 0; b < batches && room < (em ? early > want ? early : want : early); b++) {   /* (a pass sorts every unit: ~10 ms) */
+                if (!swap_write(now_s, a, staging, &write_cursor, chunks_per_batch)) {
+                    if (pin_count && !b) none_until = now_s + 4;   /* (nothing cold enough: not looked for every second) */
+                    break;
+                }
+                if (quiet) break;
+            }
         swap_trim_kept();
         if (now_ms() >= next_report) {
             next_report = now_ms() + 60000;
@@ -2495,6 +2754,19 @@ static void *cold_store(void *unused) {
                              (unsigned long long)((uint64_t)ext_next * EXT_UNITS * UNIT >> 20),
                              (unsigned long long)((uint64_t)ext_max * EXT_UNITS * UNIT >> 20), (unsigned long long)(room >> 20),
                              (unsigned long long)(want >> 20));
+            hos_ps5_klog_now("[ps5] cold store: %llu faults on watched memory so far, %llu units of 64 KiB given back by them and by "
+                             "readers that asked first (COLDRUN1%s)", (unsigned long long)__atomic_load_n(&cold_faults, __ATOMIC_RELAXED),
+                             (unsigned long long)__atomic_load_n(&cold_opened, __ATOMIC_RELAXED),
+                             cold_run ? "; HOS_PS5_COLD_RUN=0: one fault each" : " off");
+            uint64_t held_now = 0, committed_now = 0;
+            for (uint64_t u = 0; u < GUEST_UNITS; u++)
+                if (unit_state[u] == U_COMMITTED) committed_now++, held_now += __atomic_load_n(&unit_pinned[u], __ATOMIC_RELAXED) != 0;
+            hos_ps5_klog_now("[ps5] cold store: %llu of %llu MiB of the game's memory held by the GPU or a file call now (PIN1%s); read back in "
+                             "%llu runs, %.1f units each; %llu MiB of zeros not written; %llu writes given up for a thread that waited",
+                             (unsigned long long)(held_now * UNIT >> 20), (unsigned long long)(committed_now * UNIT >> 20),
+                             pin_count ? "" : " off: for good", (unsigned long long)swap_in_calls,
+                             swap_in_calls ? (double)swap_in_n / (double)swap_in_calls : 0.0,
+                             (unsigned long long)(swap_zero_n * UNIT >> 20), (unsigned long long)swap_gave_up);
             hos_ps5_klog_now("[ps5] cold store: chunks looked at %llu: %llu not whole ours, %llu with a GPU-held unit, %llu too warm, "
                              "%llu not cold enough, %llu taken", (unsigned long long)sw_chunks, (unsigned long long)sw_split,
                              (unsigned long long)sw_pinned, (unsigned long long)sw_warm, (unsigned long long)sw_young,
@@ -2513,6 +2785,10 @@ void hos_ps5_cold_store_start(void) {
     const char *e = getenv("HOS_PS5_SWAP");
     if (e && *e == '0') return;
     if (cold_watch) return;   /* (the cold meter runs: HOS_PS5_COLD) */
+    const char *run = getenv("HOS_PS5_COLD_RUN");
+    cold_run = !(run && *run == '0');
+    const char *pins = getenv("HOS_PS5_PIN_COUNT");
+    pin_count = !(pins && *pins == '0');
     const uint64_t max = env_mb("HOS_PS5_SWAP_MB", 4096);
     ext_max = (uint32_t)(max / (EXT_UNITS * UNIT));
     cold_watch = calloc(GUEST_UNITS, 1);
@@ -2524,7 +2800,7 @@ void hos_ps5_cold_store_start(void) {
     ext_free = calloc(ext_max + 1, sizeof *ext_free);
     void *scratch = NULL;
     if (!cold_watch || !swap_slot || !swap_back || !watch_since || !watch_after || !ext_refs || !ext_free || !ext_max ||
-        ps5_vrange_reserve(UNIT, NULL, UNIT, &scratch) != 0) {
+        ps5_vrange_reserve(SCRATCH_UNITS * UNIT, NULL, UNIT, &scratch) != 0) {
         hos_ps5_klog_now("[ps5] cold store: off (no room for its tables)");
         free(swap_slot), swap_slot = NULL;
         free(cold_watch), cold_watch = NULL;

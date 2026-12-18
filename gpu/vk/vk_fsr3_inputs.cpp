@@ -696,6 +696,15 @@ void publish_temporal(VkImageView color, VkImageView depth, VkImage depth_image,
     }
 }
 
+void publish_reprojection(const float reproject[16], const float clip_jitter[2]) {
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    if (!s.have_frame) return;
+    std::memcpy(s.frame.reproject, reproject, sizeof s.frame.reproject);
+    s.frame.clip_jitter[0] = clip_jitter[0], s.frame.clip_jitter[1] = clip_jitter[1];
+    s.frame.has_reproject = true;
+}
+
 uint64_t motions_taken() { return st().taken.load(std::memory_order_relaxed); }
 
 void upscaled(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) {

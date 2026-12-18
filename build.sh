@@ -26,7 +26,7 @@ ncores() { if command -v nproc > /dev/null 2>&1; then nproc; else sysctl -n hw.n
 export LC_ALL=C
 
 TITLE_ID=PPSA93339
-VERSION=3.3.0
+VERSION=4.0.0
 # (the game's program as the build lifts it, decompressed: the same from any good dump of 1.1.1)
 EXEFS_SHA256="2591fb99008d0814f8056c3f36b36790048ed857ff0ae2bb3a4c1e37b960a4de  main
 94c154d83cbaca00d092958cc2b3a0494d7308fe49de8cb33ece7e9e67303ea7  main.npdm
@@ -212,7 +212,7 @@ step "the game's program: read out of the .nup and translated to C (5 to 15 minu
 lift_env=$(env | grep -E '^(OOT_LIFT_FAST|A64_[A-Z0-9_]+)=' | LC_ALL=C sort | tr '\n' ' ' || true)
 lift_hash=$( (sha256sum nx2/lift.py nx2/oot_patches.py nx2/split_hot.py ps5/profiles/hot_funcs_longshot_v3.txt \
     nx2/fastfp.py nx2/fastvec.py nx2/vecfp.py nx2/fpxkeep.py nx2/cmpflags.py nx2/guest_locals.py nx2/lift_fast.py \
-    nx2/ran_funcs.txt; printf '%s\n' "$lift_env") | sha256sum | cut -c1-16)
+    nx2/ran_funcs.txt nx2/oot_shadow.py; printf '%s\n' "$lift_env") | sha256sum | cut -c1-16)
 lift_mark="$nup_id $lift_hash"
 lift_done=$(cat work/lift/.done 2> /dev/null || true)
 if [[ -f work/lift/sa/gen/a64_table.c && -f work/lift/sa/image/image.bin && ( $lift_done == "$lift_mark" || ( $lift_done == "$nup_id "* && $lift_done == *" $lift_hash" ) ) ]]; then

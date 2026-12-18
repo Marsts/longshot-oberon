@@ -29,6 +29,8 @@ bool gprof_begin(VkCommandBuffer cmd);
 void gprof_end(VkCommandBuffer cmd, const std::string& label, int items = 1, uint64_t bytes = 0);
 /// A draw of program key into the open pass (RX_VK_PASS_TIMING=2): the run of draws of one program is timed
 void gprof_run(VkCommandBuffer cmd, uint64_t key);
+/// (2026-12-16, PASSEND1) Something counted in the report, by what it was: which rule ended a pass, at which program's draw
+void gprof_count(const char* what, uint64_t key);
 /// The slot's work completed: its spans are added to the totals
 void gprof_collect(int slot);
 /// Every 120 presents (frames of them): every 600, the report

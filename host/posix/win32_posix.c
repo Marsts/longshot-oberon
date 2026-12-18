@@ -332,6 +332,8 @@ static void *thr_cpu_report(void *unused) {
 void hos_ps5_thread_cpu_start(void) {
     const char *e = getenv("HOS_PS5_THREAD_CPU");
     if (e && atoi(e) == 0) return;
+    extern volatile int hos_klog_quiet;   /* (STATS0: not while nobody reads the log; HOS_PS5_THREAD_CPU=1 keeps it on) */
+    if (hos_klog_quiet && !e) return;
     pthread_t th;
     void hos_ps5_klog_now(const char *fmt, ...);
     const int r = pthread_create(&th, NULL, thr_cpu_report, NULL);
@@ -1213,13 +1215,17 @@ HANDLE CreateFileA(LPCSTR name, DWORD access, DWORD share, void *attr, DWORD dis
 }
 BOOL ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, OVERLAPPED *ov) {
     const double t0 = io_ms();
+    void hos_ps5_unpin(const void *addr, size_t size);   /* (PIN1: what hos_ps5_commit_now took for the call) */
     const BOOL r = ReadFile_inner(h, buf, n, got, ov);
+    hos_ps5_unpin(buf, n);
     io_note("read", io_name_of(h), (long)n, t0);   /* (IO1: the file's name, as opened) */
     return r;
 }
 BOOL WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *put, OVERLAPPED *ov) {
     const double t0 = io_ms();
+    void hos_ps5_unpin(const void *addr, size_t size);   /* (PIN1) */
     const BOOL r = WriteFile_inner(h, buf, n, put, ov);
+    hos_ps5_unpin(buf, n);
     io_note("write", io_name_of(h), (long)n, t0);
     return r;
 }
@@ -1276,8 +1282,12 @@ HANDLE IO_INNER(CreateFileA)(LPCSTR name, DWORD access, DWORD share, void *attr,
 IO_STATIC BOOL IO_INNER(ReadFile)(HANDLE h, void *buf, DWORD n, DWORD *got, OVERLAPPED *ov) {
     if (got) *got = 0;
 #ifdef __PROSPERO__   /* (a guest buffer the game never touched may be only reserved: the kernel's write into it would fail) */
-    int hos_ps5_commit_now(void *addr, size_t size);
-    hos_ps5_commit_now(buf, n);
+    int hos_ps5_commit_now(void *addr, size_t size), hos_ps5_commit_over(void *addr, size_t size);
+    /* (SWAPRUN1: a read of the game's files that is sure to fill the buffer: what the cold store has of it is not read back first) */
+    const int over = n >= 65536 && is(h, H_FILE) && NUP_FILE((HFile *)h) &&
+                     (ov ? ((uint64_t)ov->OffsetHigh << 32 | ov->Offset) : ((HFile *)h)->pos) + n <= (uint64_t)nup_romfs_size(((HFile *)h)->nup);
+    if (over) hos_ps5_commit_over(buf, n);
+    else hos_ps5_commit_now(buf, n);
 #endif
     if (!is(h, H_FILE)) { last_error = ERROR_INVALID_HANDLE; return FALSE; }
     const int fd = ((HFile *)h)->fd;

@@ -47,6 +47,7 @@
 #include "../../host/hos_wide_size.h"   // (the widescreen picture's size, as host/hos_main.c works it out)
 #include "../../host/audio_output_devices.h"
 #include "vk_fsr3.h"      // (the Upscaler row: whether AMD FSR 3.1 runs on this GPU)
+#include "vk_lossless.h"  // (LSG1: the Frame generation by row on the console)
 #include "vk_fsr3fi.h"    // (the Frame generation row: whether FSR 3.1 makes the frame)
 #include "vk_fsr4.h"
 #include "vk_xess.h"
@@ -1158,6 +1159,8 @@ MENU_HINTS(hn_gpu, 0, "The best dedicated GPU.")
 /// Frame generation: how many frames are made for each of the game's
 const char* hn_framegen(int v, int variant) {
     // (2x: by AMD FSR 3.1 where it runs, from the scene's depth and motion: vk_framegen.cpp. Variant 1 is that text)
+    if (v == 2 && variant < 0 && framegen_maker() == FgMaker::Lossless)   // (LSG1)
+        return "One made frame between each two of the game's, by Lossless Scaling's shaders.";
     if (v == 2 && (variant < 0 ? fsr3fi::frames_wanted() != 0 : variant == 1))
         return "One made frame between each two of the game's, by AMD FSR 3.1 from the scene's depth and motion.";
     if (variant > 0) return nullptr;
@@ -1176,12 +1179,16 @@ const char* framegen_maker_name() {
     switch (framegen_maker()) {
     case FgMaker::Dlss: return "DLSS FG";
     case FgMaker::Fsr3: return "FSR 3.1 FG";
+    case FgMaker::Lossless: return "Lossless FG";
     case FgMaker::BuiltIn: return "Built-in FG";
     default: return nullptr;
     }
 }
 /// Frame generation by: at Auto, who makes the frames now, so a player sees whether DLSS Frame Generation runs
 const char* tx_framegen_by(int v) {
+#ifdef __PROSPERO__
+    return v ? "Lossless Scaling" : "FSR 3.1";   // (2026-12-16, LSG1: the console's two makers, neither of the PC's)
+#endif
     const char* who = v ? nullptr : framegen_maker_name();
     if (!who) return v ? "Built-in FG" : "Auto";
     static char b[40];
@@ -1215,6 +1222,12 @@ const char* framegen_skip_text(int why, unsigned most) {
 /// Its line: at Auto with another than DLSS-G making the frames, why ("Not DLSS FG now: " and framegen_skip_text). Variants
 /// (every one): Auto's, Built-in's, then "Not DLSS FG now: " with each reason
 const char* hn_framegen_by(int v, int variant) {
+#ifdef __PROSPERO__
+    if (variant > 0) return nullptr;
+    if (!v) return "AMD FSR 3.1's frame interpolation, from the scene's depth and motion.";
+    if (const char* why = variant < 0 ? lossless::problem() : nullptr) return why;
+    return "Lossless Scaling's shaders from your own Lossless.dll, with the game's camera keeping the world straight in fast turns.";
+#endif
     static const char* const t[] = {
         "NVIDIA DLSS Frame Generation where it runs (RTX 40 and newer, with the Upscaler's depth and motion), else the "
         "built-in one.",
@@ -1515,8 +1528,13 @@ Row rows[] = {
      "Makes frames between the game's own, for smoother motion, at a little input delay. Fast motion or camera cuts can "
      "show artifacts.", hn_framegen, false, true},
     {TAB_GRAPHICS, "Frame generation by", &opts.framegen_by, 0, 1, 1, tx_framegen_by,
+#ifdef __PROSPERO__   // (LSG1)
+     "Who makes the frame between two of the game's. Lossless Scaling needs your own Lossless.dll in the title's lossless "
+     "folder. Changes at once.", hn_framegen_by, false, true},
+#else
      "Who makes the frames at 2x and up. NVIDIA DLSS Frame Generation needs a temporal Upscaler (DLSS, DLAA or FSR) for "
      "the scene's depth and motion. Changes at once.", hn_framegen_by, false, true},
+#endif
     {TAB_GRAPHICS, "Frame pacing", &opts.pace, 0, 1, 1, tx_onoff, "When each frame is shown.", hn_pace},
     {TAB_GRAPHICS, "Game frame rate cap", &opts.fps_cap, 0, 6, 1, tx_fps_cap,
      "Limits frames rendered by the game. Generated frames are additional. Changes at once. "
@@ -2099,11 +2117,12 @@ bool ps5_row_allowed(int i) {
     }
     if (v == &opts.preset || v == &opts.ultrawide || v == &opts.handheld ||
         v == &opts.dlss || v == &opts.dlss_model || v == &opts.resolution ||
-        v == &opts.framegen_by || v == &opts.pace ||
+        v == &opts.pace ||
         v == &opts.fullscreen || v == &opts.vsync || v == &opts.upscale || v == &opts.wide_menus ||
         v == &opts.gpu_device || v == &opts.threaded_rendering)
         return false;
     if (v == &opts.crt_lines && opts.crt_filter == 0) return false;
+    if (v == &opts.framegen_by && opts.framegen != 2) return false;   // (LSG1: who makes the 2x frame)
     if (v == &opts.mute_background || v == &output_pick) return false;
     if (v == &opts.realtime || v == &opts.discord || v == &opts.menu_size) return false;
     if (v == &opts.pad_background || v == &opts.mouse_native || v == &opts.mouse_sens ||
@@ -3741,7 +3760,9 @@ int report_default(const Row& r, int fixed, const char** named) {
     *named = nullptr;
     if (r.value == &opts.ultrawide) return aspect_of_choice(defaults.output_res, defaults.ultrawide);
     if (r.value == &opts.game_lang) return i18n::game_lang_index();
+#ifndef __PROSPERO__   // (LSG1: the console's row shows no live state)
     if (r.value == &opts.framegen_by) *named = "Auto";
+#endif
     return fixed;
 }
 // (longshot) the Gameplay tab's Bug report: the rows not at their defaults, as the menu shows them, for its "Changes from the

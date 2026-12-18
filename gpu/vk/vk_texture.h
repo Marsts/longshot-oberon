@@ -167,6 +167,8 @@ uint64_t texture_destroy_generation();
 /// between was tex, and no bump was for all of them (gone_ring.h; RX_VK_GONE_RING=0: only when from == to, as before). A null
 /// tex (nothing resolved) stands only when nothing changed
 bool texture_kept_since(const Texture* tex, uint64_t from, uint64_t to);
+/// (DREUSE1) Changes whenever some texture's gpu_written does
+uint64_t texture_written_generation();
 // (longshot, RX_VK_FRAME_TRACE: time no other column has; totals in ns, the trace takes their differences)
 int64_t texture_readback_wait_ns();   // (a read-back's submit and wait for the GPU: the write-backs before an eviction)
 int64_t texture_frame_ns();           // (texture_frame as a whole: each present's eviction, compaction and sweeps)

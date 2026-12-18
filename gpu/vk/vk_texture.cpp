@@ -90,11 +90,21 @@ extern "C" int hos_ps5_unit_data(uintptr_t addr);
 #ifdef __PROSPERO__
 extern "C" uint64_t hos_ps5_direct_room(void);   // (host/ps5/win32_ps5.c: the title's free direct memory in all)
 extern "C" int hos_ps5_mem_emergency(void);     // (host/ps5/win32_ps5.c: the memory guard's emergency)
+extern "C" void hos_ps5_cold_open(const void* at, size_t size);   // (COLDRUN1: guest memory about to be read whole, its faults spared)
 extern "C" int hos_oot_menu_open(void);         // (host/oot_menu.c, MN1: the game's pause or panel menu is up)
 extern "C" int hos_oot_menu_pages(void);        // (host/oot_menu.c, MC1: that, or a page opened from it: the save files' lists)
 #endif
 
 namespace mkwvk {
+// (2026-12-16, DREUSE1) a texture's gpu_written through this one place, which counts the changes: a draw kept between frames looks its
+// textures' up again only when the count moved
+static std::atomic<uint64_t> written_gen{1};
+uint64_t texture_written_generation() { return written_gen.load(std::memory_order_relaxed); }
+static inline void texture_written_set(Texture& t, bool v) {
+    if (t.gpu_written == v) return;
+    t.gpu_written = v;
+    written_gen.fetch_add(1, std::memory_order_relaxed);
+}
 #ifdef __PROSPERO__
 // (PS5) The game's memory, the renderer's and the textures share the title's 13.2 GB, and a request of the game's that fails
 // ends the title: it writes to the page it did not get (Hyrule Castle Town on arrival, twice in three runs, and after a while
@@ -113,6 +123,19 @@ uint64_t ps5_evict_band() {
     static const uint64_t v = (uint64_t)(getenv("RX_VK_EVICT_BAND_MB") ? std::max(0, atoi(getenv("RX_VK_EVICT_BAND_MB"))) : 256) << 20;
     return v;
 }
+// (2026-12-17, TURNKEEP1) Hyrule Field and Kakariko sit at 900-1060 MB free from the second area on, right at the 1024 MB line above:
+// what left the view went after three seconds and came back at the next turn, read, decoded and packed again (test22.log: 3,800 let go a
+// minute against 1,600 with 2 GB free), and auxiliary maps were made at 512 texels just under the line and again at their own size just
+// over it (2,400 made, 1,531 of them twice). So what asks during play now uses half of the band that was never the game's to need: the
+// background eviction starts at the reserve + 128 MB, its age 210 presents there and 90 at the reserve; the auxiliary maps' cap starts
+// at the reserve + 64, and they come back over the eviction's line, 64 MB higher; and over the budget a texture is kept the full 300
+// presents from the reserve + 256 MB on (512 before). Under the reserve nothing changes. RX_VK_TURN_KEEP=0: all as before
+bool turn_keep() {
+    static const bool on = [] { const char* e = getenv("RX_VK_TURN_KEEP"); return !(e && env_value_off(e)); }();
+    return on;
+}
+uint64_t ps5_be_band() { return turn_keep() ? ps5_evict_band() / 2 : ps5_evict_band(); }
+uint64_t ps5_aux_band() { return turn_keep() ? ps5_evict_band() / 4 : ps5_evict_band(); }
 static std::atomic<uint64_t> ps5_pressed_n{0}, ps5_restored_n{0};
 // (2026-11-26, TP1) RX_VK_TEX_FIRST_SMALL_MB=<MB a frame> (0, off, by default): a turn's hitch is the textures that come into view at
 // once (45/52/53.log's slow submits of 30-300 ms: texture lookups 16-24 ms, uploads 10-17, descriptors 19-30, the GPU's ASTC decodes
@@ -546,6 +569,13 @@ void pool_put(Dead& d) {
 }
 /// (texture_frame, each present) the pool over its bound, or all of it while VRAM is short, and what waits in it unused for 120
 /// presents: destroyed, at most 16 a present (64 while VRAM is short). Returns how many
+bool pool_may_flush() {
+#ifdef __PROSPERO__
+    return hos_ps5_mem_emergency() != 0;
+#else
+    return true;
+#endif
+}
 size_t pool_trim() {
     // (longshot) RX_VK_POOL_IDLE=<presents>, 8 (120 before): target_pool.h
     static const uint64_t idle =
@@ -553,7 +583,11 @@ size_t pool_trim() {
     std::lock_guard lk(pool_mu);
     // (longshot #637: halved at 90%, given back only at 97%: a pool flushed at 90% made ~98k image creates in the market)
     const uint64_t full_cap = pool_cap();
-    const uint64_t cap = pool_pressure >= 2 ? 0 : pool_pressure == 1 ? full_cap / 2 : full_cap;
+    // (2026-12-17, POOLCAP1; after Longshot #4025's RX_VK_UMA_PRESSURE_POOL) On the console the pool is given back whole only in the
+    // memory guard's emergency. Under any other pressure it keeps 48 MB at least: flushed to nothing, the targets a frame lets go and
+    // takes again were made anew at every frame (test23.log: ~2 a present thrown away, 71,921 in the session), which frees nothing
+    const bool all_back = pool_pressure >= 2 && pool_may_flush();
+    const uint64_t cap = all_back ? 0 : pool_pressure ? std::min(full_cap, std::max<uint64_t>(full_cap / 2, 48ull << 20)) : full_cap;
     const size_t most = pool_pressure > 0 ? 64 : 16;
     size_t n = 0;
     // (PH1: over the bound, the oldest, held or not; then the idle ones from the oldest, but the images held for their shape stay
@@ -1668,6 +1702,9 @@ LevelGeo level_geo(const Texture& tex, uint32_t level) {   // (level: the image'
 const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scratch) {
     uint64_t avail = 0;
     const uint8_t* p = host->gpu_ptr(gpu, &avail);
+#ifdef __PROSPERO__
+    if (p && avail >= n) hos_ps5_cold_open(p, (size_t)n);   // (COLDRUN1)
+#endif
     // (below 1 TB the GPU address is the guest's: the storage as it was at the submit being replayed, where the game has
     // rewritten it since (vk_memory.cpp, "texture storage in the capture"))
     if (p && avail >= n) return gpu < (1ull << 40) ? memory_as_submitted(gpu, p, n, scratch) : p;
@@ -2071,6 +2108,16 @@ struct UploadLayoutGuard {
 }  // namespace (DS1)
 
 /// The whole texture (every level and layer dirty overlaps) unswizzled on the GPU; false: not a texture for it
+/// (2026-12-17, PARTUP1) A few KB of a big texture written by the CPU: the CPU's route uploads the GOB rows they are in, the GPU's does
+/// every layer of every level touched, and first imports the storage if it was let go. test10.log: the field's 1800x1380 x8 R16 map,
+/// 39 MB, written 1-2 KB at a time as things in the grass change, whole each time: 26 ms of the replay thread and the GPU's
+/// work after it, the hitches while walking about Hyrule Field and Kakariko. Under an eighth of it and 2 MB: by the CPU
+bool few_rows(uint64_t total, const Ranges* dirty) {
+    if (!dirty) return false;
+    uint64_t n = 0;
+    for (const auto& r : *dirty) n += std::min(r.second, total) - std::min(r.first, total);
+    return n <= (2u << 20) && n * 8 <= total;
+}
 bool upload_unswizzle_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
     if (tex.type != VK_IMAGE_TYPE_2D || tex.astc || tex.bc || !(tex.usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
         is_bc(tex.format) || is_astc(tex.format) || is_depth_format(tex.format) || nvn_tex_is_linear(&tex.d))
@@ -2816,7 +2863,7 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
     if (tex.bc) return false;   // (no CPU path into BC3)
     // (the GPU's unswizzle reads guest memory as it is: not where the capture kept the storage as it was at its submit)
     if (!(tex.gpu < (1ull << 40) && memory_has_shadow(tex.gpu, total)) &&
-        (upload_unswizzle_gpu(tex, total, dirty) || upload_unswizzle_bc_gpu(tex, total, dirty)))
+        !few_rows(total, dirty) && (upload_unswizzle_gpu(tex, total, dirty) || upload_unswizzle_bc_gpu(tex, total, dirty)))
         return up_route = UP_GPU, true;
     const bool linear = nvn_tex_is_linear(&tex.d);
     int widen_from = 0;
@@ -3572,7 +3619,7 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
             bool short_now = room < reserve;
             if (aux_first && !color) {
                 if (short_now) cap = std::max(32u, cap / 4);
-                else if (room < reserve + ps5_evict_band()) cap = 512, short_now = true;
+                else if (room < reserve + ps5_aux_band()) cap = 512, short_now = true;   // (TURNKEEP1)
             }
             if (ui_like) {
                 if (short_now) {
@@ -4617,7 +4664,7 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
         }
         tex->uploaded = true;
         tex->upload_gen = gen;
-        tex->gpu_written = false;
+        texture_written_set(*tex, false);
         tex->released = false;
         tex->retry_frame = 0;
         tex->upload_fails = 0;
@@ -5514,7 +5561,7 @@ int texture_flush_to_guest(uint64_t lo, uint64_t size) {
         done++, bytes += t->guest_size;
         if (t->gpu < lo || t->gpu + t->guest_size > hi) continue;   // (a part of it: the rest is still only in the image)
         // (its memory is its content now: CPU writes to it count again, and an image made over it uploads it)
-        t->gpu_written = false;
+        texture_written_set(*t, false);
         t->uploaded = true;
         t->upload_gen = memory_generation();
         watch_tex(t, "written back into its memory");
@@ -5578,7 +5625,7 @@ void texture_written(Texture* tex, const char* why) {
         texture_dirty(*tex, 0, mapped);
     }
     tex->last_written = frame_no;
-    tex->gpu_written = true;
+    texture_written_set(*tex, true);
     tex->gpu_gen = memory_generation();
     tex->released = false;
     tex->uploaded = true;
@@ -7143,20 +7190,24 @@ void texture_frame(uint64_t completed) {
     // (2026-11-29, BE1) the band (ps5_evict_band): while free memory is under reserve + band, every pass (BE1b) lets go of
     // RX_VK_EVICT_BAND_N (12) uploaded textures unused for RX_VK_EVICT_BAND_AGE presents (90: three seconds), oldest first,
     // 48 MB a pass at most: spread, so no pass is a hitch (yuzu's lesson: collecting at the edge stutters)
-    static const uint64_t be_age = getenv("RX_VK_EVICT_BAND_AGE") ? (uint64_t)std::max(15, atoi(getenv("RX_VK_EVICT_BAND_AGE"))) : 90;
+    static const uint64_t be_age_low = getenv("RX_VK_EVICT_BAND_AGE") ? (uint64_t)std::max(15, atoi(getenv("RX_VK_EVICT_BAND_AGE"))) : 90;
     static const size_t be_n = getenv("RX_VK_EVICT_BAND_N") ? (size_t)std::clamp(atoi(getenv("RX_VK_EVICT_BAND_N")), 1, 256) : 12;
     static uint64_t be_n_done = 0, be_b_done = 0, be_passes = 0;
     const uint64_t be_room = hos_ps5_direct_room();
     // (BE1b, lsfg12.log: no BE1 pass logged in 9,240 presents, though free memory sat at 850-1020 MB for minutes. This pass runs
     // at every tenth present only (dead_targets::pass_due, above), so "every third" was every thirtieth; now every pass, and
     // when it is due and finds nothing a line says why: what the old textures were (BE1b))
-    const bool be_now = ps5_evict_band() && be_room < ps5_tex_reserve() + ps5_evict_band() && !hos_ps5_mem_emergency();
+    const uint64_t be_line = ps5_tex_reserve() + ps5_be_band();   // (TURNKEEP1)
+    const bool be_now = ps5_evict_band() && be_room < be_line && !hos_ps5_mem_emergency();
     {
         static uint64_t be_armed;
         if (be_now && be_armed++ == 0)
             logf("vk: free memory %llu MB, under the reserve and the band (%llu): background eviction armed (BE1b)",
-                 (unsigned long long)(be_room >> 20), (unsigned long long)((ps5_tex_reserve() + ps5_evict_band()) >> 20));
+                 (unsigned long long)(be_room >> 20), (unsigned long long)(be_line >> 20));
     }
+    const uint64_t be_age = !turn_keep() || be_room <= ps5_tex_reserve() || be_room >= be_line
+                                ? be_age_low
+                                : be_age_low + 120 * (be_room - ps5_tex_reserve()) / std::max<uint64_t>(1, be_line - ps5_tex_reserve());
     // (2026-11-29, ZP4, after Rekarina 2.0's "room for the next map": a map adds 1.3-1.45 GiB, and the left one's textures went only
     // after the load (ZP2/ZP3): lsfg12.log arrived at 568 MB free and fell to 419, where new textures are made small. Now, during
     // the load's dark run, while free memory is under RX_VK_ZONE_LOAD_ROOM_MB (1536), uploaded textures last used at least
@@ -7336,7 +7387,7 @@ void texture_frame(uint64_t completed) {
             getenv("RX_VK_EVICT_KEEP_PRESENTS") ? (uint64_t)std::max(1, atoi(getenv("RX_VK_EVICT_KEEP_PRESENTS"))) : 300;
         static const uint64_t keep_room = getenv("RX_VK_EVICT_KEEP_ROOM_MB")
                                               ? (uint64_t)std::max(0, atoi(getenv("RX_VK_EVICT_KEEP_ROOM_MB"))) << 20
-                                              : ps5_tex_reserve() + (512ull << 20);
+                                              : ps5_tex_reserve() + ((turn_keep() ? 256ull : 512ull) << 20);   // (TURNKEEP1)
         static uint64_t kept_passes, short_passes;
         if (th1_on && !ps5_emergency && !sweep) {   // (TH1: the slide; whatever RX_VK_EVICT_KEEP says, which the profiles set to 0)
             const uint64_t room = hos_ps5_direct_room();
@@ -7542,6 +7593,10 @@ void texture_frame(uint64_t completed) {
             if (n >= be_n || b >= (48ull << 20)) break;
             if (frame_no - last < be_age) { if (use_sieve) continue; break; }
             if (tex->gpu_written || tex->released || tex->last_value > completed || chosen.count(tex)) continue;
+            // (2026-12-16, BIGTEX1: not the world's material array, 1365x1365 of 90 layers, 214 MB, over a room that does not draw it. Made
+            // again at the next door it held one frame for 280 ms: all three of the Forest Temple's freezes in test8. It goes once less
+            // than the reserve is free, or after a minute unused; at an area load as before)
+            if (tex->bytes >= (96ull << 20) && be_room >= ps5_tex_reserve() && frame_no - last < 3600) continue;
             evict.push_back({tex, false, false, false});
             n++, b += tex->bytes + tex->pad;
         }
@@ -7567,7 +7622,7 @@ void texture_frame(uint64_t completed) {
         if (n && (++be_passes == 1 || be_passes % 100 == 0))
             logf("vk: free memory %llu MB, under the reserve and the band (%llu): %llu textures unused for %llu presents let go in "
                  "the background so far (%llu MB, %llu passes; BE1)", (unsigned long long)(be_room >> 20),
-                 (unsigned long long)((ps5_tex_reserve() + ps5_evict_band()) >> 20), (unsigned long long)be_n_done,
+                 (unsigned long long)(be_line >> 20), (unsigned long long)be_n_done,
                  (unsigned long long)be_age, (unsigned long long)(be_b_done >> 20), (unsigned long long)be_passes);
     }
     {   // (ZP4: the left map's textures during the load, above)
@@ -7616,7 +7671,13 @@ void texture_frame(uint64_t completed) {
     // must stay over it; 1152 with 4 at a time brings them back once the dip is over
     static const uint64_t restore_room = getenv("RX_VK_RESTORE_ROOM_MB")
         ? std::max<uint64_t>((uint64_t)std::max(0, atoi(getenv("RX_VK_RESTORE_ROOM_MB"))) << 20, ps5_tex_reserve() + (64ull << 20))
-        : ps5_tex_reserve() / 4 * 5;
+        : ps5_tex_reserve() + (turn_keep() ? 48ull << 20 : ps5_tex_reserve() / 4);
+    // (2026-12-17, SMALLBACK1: 960 MB until now. In test23.log's last Hyrule Field free memory sat at 630-917 MB for three minutes, 1043
+    // once: what the area's entry (469 MB) made at 32 and 128 texels stayed so, the ground under Link among it, 1,600 more were made small
+    // and half came back. Now a texture on screen comes back from the reserve + 48 MB on, and what was not looked at lately makes room for
+    // it (BE1b lets go up to the reserve + 128). Those off screen still wait for 960, or for RX_VK_RESTORE_ROOM_MB where that is set:
+    // 832 in the usual longshot_env.txt, where this had raised theirs to 960 and changed nothing on screen)
+    static const uint64_t restore_off = getenv("RX_VK_RESTORE_ROOM_MB") ? restore_room : std::max<uint64_t>(restore_room, ps5_tex_reserve() / 4 * 5);
     static const int restore_n = getenv("RX_VK_RESTORE_N") ? std::clamp(atoi(getenv("RX_VK_RESTORE_N")), 1, 32) : 2;
     // (TP5, 58.log: with TP4 the ones on screen came back during the turn itself, at their own size and past the budget, on top of
     // the turn's new ones: slow submits 1.66 every 10 s against 0.43 in 56. RX_VK_TEX_FIRST_SMALL_CALM=<presents> (15): none made
@@ -7686,7 +7747,7 @@ void texture_frame(uint64_t completed) {
     // to 512 px between restore_room and reserve+band (only skipping aux maps already >= 512 px to avoid AC1's loop).
     const uint64_t restore_now = hos_ps5_direct_room();
     if (restore_now > restore_room) {
-        const uint64_t band_top = ps5_tex_reserve() + ps5_evict_band();
+        const uint64_t band_top = ps5_tex_reserve() + ps5_be_band();   // (TURNKEEP1)
         auto can_restore = [&](const Texture* tex) {
             if (!tex->pressed || tex->first_small || tex->gpu_written || tex->released || tex->last_value > completed)
                 return false;   // (TP6: first_small ones are TP's)
@@ -7724,7 +7785,7 @@ void texture_frame(uint64_t completed) {
                 if (bytes >= avail_cap) break;
             }
         }
-        if (!n) {
+        if (!n && restore_now > restore_off) {   // (SMALLBACK1)
             for (auto it = order.rbegin(); it != order.rend() && n < restore_n; ++it) {
                 Texture* tex = it->second;
                 if (!can_restore(tex)) continue;
@@ -7993,7 +8054,7 @@ void texture_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, cons
         const uint64_t guest = host->gpu_guest(t->gpu);
         if (guest) memory_stamp(guest, t->L.size);
         auto [a, b] = by_gpu.equal_range(t->gpu);
-        for (auto it = a; it != b; ++it) it->second->gpu_written = false, it->second->checked_epoch = 0;
+        for (auto it = a; it != b; ++it) texture_written_set(*it->second, false), it->second->checked_epoch = 0;
     }
 }
 

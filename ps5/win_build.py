@@ -20,7 +20,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TITLE_ID = "PPSA93339"
-VERSION = "3.3.0"
+VERSION = "4.0.0"
 EXEFS_SHA256 = {
     "main": "2591fb99008d0814f8056c3f36b36790048ed857ff0ae2bb3a4c1e37b960a4de",
     "main.npdm": "94c154d83cbaca00d092958cc2b3a0494d7308fe49de8cb33ece7e9e67303ea7",
@@ -218,7 +218,8 @@ def main():
         return all(os.path.isfile(os.path.join(d, n)) and sha256(os.path.join(d, n)) == h for n, h in EXEFS_SHA256.items())
 
     step("the game's program: read out of the .nup and translated to C (5 to 15 minutes)")
-    lift_files = ("nx2/lift.py", "nx2/oot_patches.py", "nx2/split_hot.py", "ps5/profiles/hot_funcs_longshot_v3.txt")
+    lift_files = ("nx2/lift.py", "nx2/oot_patches.py", "nx2/split_hot.py", "ps5/profiles/hot_funcs_longshot_v3.txt",
+                  "nx2/oot_shadow.py")   # (4.0.0: as build.sh: the shadow hook goes in at the lift)
     lift_hash = hashlib.sha256("".join(sha256(os.path.join(ROOT, *f.split("/"))) + "  " + f + "\n"
                                        for f in lift_files).encode()).hexdigest()[:16]
     lift_mark = nup_id + " " + lift_hash

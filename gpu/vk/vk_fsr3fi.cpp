@@ -307,6 +307,9 @@ struct State {
     uint32_t width = 0, height = 0, render_width = 0, render_height = 0;
     VkFormat present_format = VK_FORMAT_UNDEFINED;
     uint32_t ready = 0;                  ///< how many of `made` exist
+    bool of_half_res = false;            ///< (HALFOF1) the flow walks luma mips 1..6 (uw/2 x uh/2), not 0..6
+    uint32_t of_width = 0, of_height = 0;   ///< the luma size the flow's search runs at
+    uint32_t of_levels = kOfLevels;      ///< its pyramid levels (6 at half resolution)
     uint32_t flow_width[kOfLevels]{}, flow_height[kOfLevels]{};
 
     // Constant block layout; storage belongs to each recording, not a fixed frame ring.
@@ -701,6 +704,16 @@ uint32_t frames_wanted() {
     return asked() && capable() ? 1u : 0u;
 }
 
+/// (HALFOF1, 2026-12-16; Longshot #3374) Whether FSR 3.1's optical flow runs at half the display's resolution: luma mips 1 to 6 for
+/// 0 to 6, a quarter of the pixels searched, filtered and scaled. At 1080p that search was 44 % of the pass upstream. From 1440p
+/// up by default (its room is wanted there); RX_VK_FSR3FI_HALF_OF=1: at every size, =0: never. Only what the game's own motion
+/// vectors do not cover (shadows, reflections, effects) is found by this search, a little coarser then
+bool optical_flow_half_res(uint32_t width, uint32_t height) {
+    if (width < 16 || height < 16) return false;
+    static const int asked = getenv("RX_VK_FSR3FI_HALF_OF") ? atoi(getenv("RX_VK_FSR3FI_HALF_OF")) : -1;
+    return asked >= 0 ? asked != 0 : (uint64_t)width * height >= 2560ull * 1440ull;
+}
+
 bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t render_height,
              VkFormat present_format, bool allow_alloc, bool zero_copy_prev, bool zero_copy_out) {
     if (!capable() || g.failed) return false;
@@ -753,12 +766,19 @@ bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t re
     // The flow pyramid's levels are halved rounding up, which is not what a mip chain does: the SDK
     // allocates a texture a level for exactly this reason, and so does this. The luma pyramid's
     // levels are halved rounding down, which is a mip chain, so that one is a single mipped image.
-    g.flow_width[0] = (uw + kOfBlockSize - 1) / kOfBlockSize;
-    g.flow_height[0] = (uh + kOfBlockSize - 1) / kOfBlockSize;
-    for (uint32_t l = 1; l < kOfLevels; l++) {
+    // In half-res mode, luma is still prepared at display size (mips 0..6) and optical flow walks
+    // mips 1..6 (uw/2 x uh/2 -> 6 levels), cutting search/filter/scale/vector-field work by 4x.
+    const bool half_res = optical_flow_half_res(uw, uh);
+    const uint32_t of_w = half_res ? std::max(1u, uw / 2) : uw;
+    const uint32_t of_h = half_res ? std::max(1u, uh / 2) : uh;
+    const uint32_t of_levels = half_res ? kOfLevels - 1 : kOfLevels;
+    g.flow_width[0] = (of_w + kOfBlockSize - 1) / kOfBlockSize;
+    g.flow_height[0] = (of_h + kOfBlockSize - 1) / kOfBlockSize;
+    for (uint32_t l = 1; l < of_levels; l++) {
         g.flow_width[l] = (g.flow_width[l - 1] + 1) / 2;
         g.flow_height[l] = (g.flow_height[l - 1] + 1) / 2;
     }
+    for (uint32_t l = of_levels; l < kOfLevels; l++) g.flow_width[l] = g.flow_height[l] = 0;
     const uint32_t pyramid_w = std::max(1u, uw / 2), pyramid_h = std::max(1u, uh / 2);
     const uint32_t pyramid_levels = std::min(
         kPyramidMips,
@@ -773,9 +793,10 @@ bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t re
     bool made = true;
     for (uint32_t i = 0; i < 2 && made; i++) {
         made = made && make_image(g.of_luma[i], VK_FORMAT_R8_UINT, uw, uh, luma_levels);
-        for (uint32_t l = 0; l < kOfLevels && made; l++)
+        for (uint32_t l = 0; l < of_levels && made; l++)
             made = made && make_image(g.of_flow[i][l], VK_FORMAT_R16G16_SINT, g.flow_width[l],
                                       g.flow_height[l]);
+        for (uint32_t l = of_levels; l < kOfLevels; l++) drop_image(g.of_flow[i][l]);
     }
     made = made && make_image(g.of_vector, VK_FORMAT_R16G16_SINT, g.flow_width[0], g.flow_height[0]);
     // The flow this backend records carries no per-block confidence, and neither does the SDK's: its
@@ -817,6 +838,7 @@ bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t re
         return false;
     }
     g.width = uw, g.height = uh, g.render_width = rw, g.render_height = rh;
+    g.of_half_res = half_res, g.of_width = of_w, g.of_height = of_h, g.of_levels = of_levels;
     g.present_format = present_format;
     g.ready = n;
     g.zero_copy_prev = zero_copy_prev;
@@ -825,9 +847,9 @@ bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t re
     g.first_frame = true;
     g.parity = 0;
     g.of_frame_index = 0;
-    logf("vk: fsr3fi: %ux%u from %ux%u inputs, flow %ux%u, pyramid %ux%u with %u levels, %u made "
+    logf("vk: fsr3fi: %ux%u from %ux%u inputs, flow %ux%u%s, pyramid %ux%u with %u levels, %u made "
          "frame(s) (format %d%s)",
-         uw, uh, rw, rh, g.flow_width[0], g.flow_height[0], pyramid_w, pyramid_h, pyramid_levels, n,
+         uw, uh, rw, rh, g.flow_width[0], g.flow_height[0], half_res ? " (half resolution)" : "", pyramid_w, pyramid_h, pyramid_levels, n,
          (int)present_format,
          (zero_copy_prev || zero_copy_out) ? ", zero-copy I/O (FSR3_PERF3)" : "");
     return true;
@@ -921,7 +943,7 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     // GetOpticalFlowSize() in the GLSL reads this back as (1 / scale) / block size, so the scale is
     // the reciprocal of the display size and nothing else; it is also what turns a flow vector in
     // luma pixels into the UV motion the vector field packs.
-    k.optical_flow_scale[0] = 1.0f / (float)uw, k.optical_flow_scale[1] = 1.0f / (float)uh;
+    k.optical_flow_scale[0] = 1.0f / (float)g.of_width, k.optical_flow_scale[1] = 1.0f / (float)g.of_height;   // (HALFOF1)
     k.optical_flow_block_size = (int32_t)kOfBlockSize;
     // (2026-12-07, G9/G10, RX_VK_FSR3_NEAR_TUNE=1) Bit 16 of dispatchFlags enables tuned FI_NEAR_GUARD / FI_OF_GUARD
     // thresholds in the vendored FI shaders so opaque close-up Link stays crisp while faded crawlspace Link stays clean.
@@ -935,7 +957,7 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     }
     k.dispatch_flags = (near_tune && !in.faded_near_actor) ? (1 << 16) : 0;   // (bit 16: RX_VK_FSR3_NEAR_TUNE unless faded Link)
     k.max_render_size[0] = rw, k.max_render_size[1] = rh;
-    k.optical_flow_half_res_mode = 0;
+    k.optical_flow_half_res_mode = g.of_half_res ? 1 : 0;
     k.num_instances = 1;
     k.interpolation_rect_base[0] = 0, k.interpolation_rect_base[1] = 0;
     k.interpolation_rect_size[0] = uw, k.interpolation_rect_size[1] = uh;
@@ -994,9 +1016,13 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     memcpy(mapped + at_fi, &k, sizeof k);
     memcpy(mapped + at_game_pyramid, &game_pyramid, sizeof game_pyramid);
     memcpy(mapped + at_frame_pyramid, &frame_pyramid, sizeof frame_pyramid);
-    memcpy(mapped + at_of, &of, sizeof of);   // (slot 0: the passes before the flow's own pyramid)
-    for (uint32_t l = 0; l < kOfLevels; l++) {
+    memcpy(mapped + at_of, &of, sizeof of);   // (slot 0: prepare_luma / luminance_pyramid / scd at full uw x uh)
+    for (uint32_t l = 0; l < g.of_levels; l++) {
         OfConstants level = of;
+        // LoadFirstImagePackedLuma/LoadSecondImagePackedLuma clamp against DisplaySize() >> pyramid_level,
+        // so the search/scale passes receive g.of_width x g.of_height (uw/2 x uh/2 in half-res mode).
+        level.input_luma_resolution[0] = (int32_t)g.of_width, level.input_luma_resolution[1] = (int32_t)g.of_height;
+        level.pyramid_level_count = g.of_levels;
         level.pyramid_level = l;
         memcpy(mapped + at_of + (VkDeviceSize)(l + 1) * g.slot_of, &level, sizeof level);
     }
@@ -1192,11 +1218,13 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     // at every level as well as at every frame: the search writes A, the filter reads A and writes B,
     // and the scale reads B and seeds the next level down. The index arithmetic is the SDK's
     // (isOddFrame != isOddLevel), written as one exclusive or.
-    for (int32_t l = (int32_t)kOfLevels - 1; l >= 0; l--) {
+    const uint32_t mip_shift = g.of_half_res ? 1u : 0u;
+    for (int32_t l = (int32_t)g.of_levels - 1; l >= 0; l--) {
         const uint32_t a = ((p ^ (uint32_t)l) & 1u), b = a ^ 1u;
-        const uint32_t luma_w = std::max(1u, (uint32_t)uw >> l), luma_h = std::max(1u, (uint32_t)uh >> l);
+        const uint32_t luma_w = std::max(1u, g.of_width >> l), luma_h = std::max(1u, g.of_height >> l);
         {
-            const Resource res[]{level(g.of_luma[p], (uint32_t)l), level(g.of_luma[q], (uint32_t)l),
+            const Resource res[]{level(g.of_luma[p], (uint32_t)l + mip_shift),
+                                 level(g.of_luma[q], (uint32_t)l + mip_shift),
                                  tex(g.of_flow[a][l]), tex(g.of_scd_output),
                                  cb_of((uint32_t)l + 1)};
             const bool pair_setup = overlap && l == (int32_t)kOfLevels - 1;
@@ -1218,7 +1246,8 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
             if (pair_gmv) dispatch_fi_game_mv_field();
         }
         if (l > 0) {
-            const Resource res[]{level(g.of_luma[p], (uint32_t)l), level(g.of_luma[q], (uint32_t)l),
+            const Resource res[]{level(g.of_luma[p], (uint32_t)l + mip_shift),
+                                 level(g.of_luma[q], (uint32_t)l + mip_shift),
                                  tex(g.of_flow[b][l]), tex(g.of_flow[b][l - 1]),
                                  tex(g.of_scd_output), cb_of((uint32_t)l + 1)};
             const bool pair_gpyr = overlap && !reset && l == (int32_t)kOfLevels - 1;
@@ -1308,6 +1337,17 @@ VkImage made_image() { return g.ready ? g.made[0].image : VK_NULL_HANDLE; }
 bool ready() { return g.ready != 0 && (g.made[0].image != VK_NULL_HANDLE || g.zero_copy_out); }
 
 void reset() { g.first_frame = true; }
+
+void release() {
+    if (!g.ready) return;
+    {
+        std::lock_guard lock(dev.present_mu);
+        device_wait_idle_locked();
+    }
+    for (Image* t : all_images()) destroy_now(*t);
+    g.ready = 0, g.width = g.height = 0, g.first_frame = true;
+    logf("vk: fsr3fi: its images let go while another maker makes the frames");
+}
 
 uint64_t scd_forced_repeats() { return g.scd_forced; }
 

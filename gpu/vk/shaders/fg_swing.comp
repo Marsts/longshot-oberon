@@ -1,0 +1,304 @@
+#version 450
+// (2026-12-17, LSG5) The frame halfway while the camera swings round: a 180 degree turn goes by in six of the game's frames, up to a
+// third of the picture from one to the next. The pictures alone cannot be followed over that (vk_lossless.cpp: Lossless Scaling's
+// shaders): beside the world rushing past, Link, whom the camera turns about, was seen through and stood left and right of himself.
+// The game knows where all of it goes. So in these few frames nothing of the chain's is taken:
+//   pass 0 (now)  every pixel of the new frame carried halfway by its own motion: the nearest one there is kept, its motion with it
+//                 And where something bright moves (Navi): its glow is in no depth, and lies over the world where it is in each frame
+//   pass 1 (then) the same for the frame before's still world: what the new frame hides or has out of its view
+//   pass 2 (made) the picture: what pass 0 says comes to a pixel, from both frames where both show it, else from the one that does
+//   pass 3 (keep) every frame, fg_guide.comp's pass 8 with one thing more: this frame's depth for the next one, the lowest bit set where
+//                 a figure is. Where it stood the next frame cannot tell, and half of Link would stay behind with the still world
+#ifndef PASS
+#define PASS 2
+#endif
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant, row_major) uniform P {
+    mat4 reproject;   // (passes 0 and 2: the new frame's jittered clip space to the frame before's; pass 1: the other way)
+    vec2 jitter;      // (the new frame's, in clip space)
+    ivec2 size;       // (the made frame's)
+    ivec2 render;     // (the motion's and the depth's)
+    int mode;         // (2: what it does shown: green both frames, blue the new one alone, red the one before, white neither)
+    int then;         // (the frame before's depth is there: 1; 2: with its figures marked)
+} pc;
+#define half_size ((pc.size + 1) / 2)
+
+bool inside(vec2 uv) { return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))); }
+ivec2 texel(vec2 uv) { return clamp(ivec2(uv * vec2(pc.render)), ivec2(0), pc.render - 1); }
+/// Where pc.reproject puts what is at uv as near as d (reversed depth), as a motion in 0..1 of the picture; z: how near it is there
+vec2 carried(vec2 uv, float d, vec2 off, out float z) {
+    const vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, (1.0 - d) * 2.0 - 1.0, 1.0), to = pc.reproject * clip;
+    z = 0.0;
+    if (to.w <= 1e-6) return vec2(9.0);
+    z = 0.5 - 0.5 * to.z / to.w;
+    const vec2 at = to.xy / to.w, from = clip.xy - off;
+    return vec2(at.x - from.x, from.y - at.y) * 0.5;
+}
+/// 10 bits of nearness (1 % a step), 11 and 11 of motion in pixels of the made frame; 0: over 1,000 pixels, not followed
+uint packed(float d, vec2 m) {
+    const ivec2 q = ivec2(round(m * vec2(pc.size))) + 1024;
+    if (any(lessThan(q, ivec2(1))) || any(greaterThan(q, ivec2(2047)))) return 0u;
+    return (uint(clamp((log2(max(d, 1e-7)) + 14.0) * (1022.0 / 14.0), 0.0, 1022.0)) + 1u) << 22 | uint(q.x) << 11 | uint(q.y);
+}
+vec2 motion_in(uint w) { return (vec2(ivec2(w >> 11 & 2047u, w & 2047u)) - 1024.0) / vec2(pc.size); }
+float near_in(uint w) { return exp2((float(w >> 22) - 1.0) * (14.0 / 1022.0) - 14.0); }
+
+#if PASS != 1
+layout(binding = 1) uniform sampler2D depth;    // (reversed: 1 - the game's)
+layout(binding = 2) uniform sampler2D motion;   // (render pixels from the new frame toward the one before, the figures' own in it)
+/// The motion of what the new frame shows at a texel, toward the frame before; d: how near it is, z: how near it was; own: a figure's
+vec2 moves(ivec2 t, vec2 uv, out float d, out float z, out bool own) {
+    d = texelFetch(depth, t, 0).r;
+    const vec2 c = carried(uv, d, pc.jitter, z), o = texelFetch(motion, t, 0).xy / vec2(pc.render);
+    own = length((o - c) * vec2(pc.render)) > 1.5 + 0.03 * length(c * vec2(pc.render));
+    if (own) z = d;
+    return own ? o : c;
+}
+#endif
+
+// (lights: how near the next one is, 10 bits, and its motion, for every 16x16 pixels within kGlow of it; where it was, halfway and now,
+// one below the other)
+const int kTile = 16;
+const float kGlow = 144.0;
+#define light_tiles ((pc.size + kTile - 1) / kTile)
+
+#if PASS == 0
+layout(binding = 0, r32ui) uniform uimage2D halfway;
+layout(binding = 3) uniform sampler2D scene_b;
+layout(binding = 4, r32ui) uniform uimage2D lights;
+void main() {
+    const ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(t, pc.render))) return;
+    const vec2 u = (vec2(t) + 0.5) / vec2(pc.render);
+    float d, z;
+    bool own;
+    const vec2 m = moves(t, u, d, z, own);
+    const uint w = packed(d, m);
+    if (w == 0u) return;
+    const ivec2 at = ivec2(floor((u + 0.5 * m) * vec2(half_size) - 0.5));
+    for (int y = 0; y < 2; y++)
+        for (int x = 0; x < 2; x++) {
+            const ivec2 p = at + ivec2(x, y);
+            if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, half_size))) imageAtomicMax(halfway, p, w);
+        }
+    if (!own || ((t.x | t.y) & 7) != 0) return;   // (one pixel of 64: a light is larger)
+    const vec3 c = textureLod(scene_b, u, 0.0).rgb;
+    if (min(c.r, min(c.g, c.b)) < 0.85) return;
+    for (int k = 0; k < 3; k++) {
+        const vec2 p = (u + m * (1.0 - 0.5 * float(k))) * vec2(pc.size);
+        const ivec2 a = max(ivec2(floor((p - kGlow) / float(kTile))), ivec2(0)), b = min(ivec2(floor((p + kGlow) / float(kTile))), light_tiles - 1);
+        for (int y = a.y; y <= b.y; y++)
+            for (int x = a.x; x <= b.x; x++) {
+                const float near = 1.0 - length((vec2(x, y) + 0.5) * float(kTile) - p) / kGlow;
+                if (near > 0.0) imageAtomicMax(lights, ivec2(x, y + k * light_tiles.y), uint(near * 1022.0 + 1.0) << 22 | w & 0x3fffffu);
+            }
+    }
+}
+#elif PASS == 1
+layout(binding = 0, r32ui) uniform uimage2D halfway;
+layout(binding = 1) uniform sampler2D depth_then;   // (the lowest bit: a figure's)
+void main() {
+    const ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(t, pc.render))) return;
+    const float d = texelFetch(depth_then, t, 0).r;
+    if ((floatBitsToUint(d) & 1u) != 0u && pc.then == 2) return;
+    const vec2 u = (vec2(t) + 0.5) / vec2(pc.render);
+    float z;
+    const vec2 m = carried(u, d, vec2(0.0), z);
+    const uint w = packed(d, m);
+    if (w == 0u) return;
+    const ivec2 at = ivec2(floor((u + 0.5 * m) * vec2(half_size) - 0.5));
+    for (int y = 0; y < 2; y++)
+        for (int x = 0; x < 2; x++) {
+            const ivec2 p = at + ivec2(x, y);
+            if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, half_size))) imageAtomicMax(halfway, p, w);
+        }
+}
+#elif PASS == 3
+layout(binding = 0, r32f) uniform writeonly image2D kept;
+void main() {
+    const ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(t, pc.render))) return;
+    float d, z;
+    bool own;
+    const vec2 u = (vec2(t) + 0.5) / vec2(pc.render), m = moves(t, u, d, z, own);
+    // (one that only turns where it stands is as good as still: a leg the next frame hides behind the other may come from here)
+    if (own) own = length((m - carried(u, d, pc.jitter, z)) * vec2(pc.render)) > 12.0 + 0.03 * length(m * vec2(pc.render));
+    imageStore(kept, t, vec4(uintBitsToFloat(floatBitsToUint(d) & ~1u | (own ? 1u : 0u))));
+}
+#else
+layout(binding = 0, rgba8) uniform writeonly image2D made;
+layout(binding = 3) uniform sampler2D scene_a;      // (the frame before, without its HUD)
+layout(binding = 4) uniform sampler2D scene_b;      // (the new frame, without its HUD)
+layout(binding = 5) uniform sampler2D depth_then;
+layout(binding = 6, r32ui) uniform readonly uimage2D from_now;
+layout(binding = 7, r32ui) uniform readonly uimage2D from_then;
+layout(binding = 8, r32ui) uniform readonly uimage2D lights;
+/// How near a light is to a place (0 .. 1) in the frame before (when 0), halfway (1) or in the new one (2); its motion
+float lit(vec2 uv, int when, out vec2 m) {
+    const vec2 at = uv * vec2(pc.size) / float(kTile) - 0.5, f = fract(at);
+    const ivec2 o = ivec2(floor(at));
+    float n[4];
+    uint best = 0u;
+    for (int i = 0; i < 4; i++) {
+        const uint w = imageLoad(lights, clamp(o + ivec2(i & 1, i >> 1), ivec2(0), light_tiles - 1) + ivec2(0, when * light_tiles.y)).r;
+        n[i] = float(w >> 22) / 1023.0, best = max(best, w);
+    }
+    m = motion_in(best);
+    return best == 0u ? 0.0 : mix(mix(n[0], n[1], f.x), mix(n[2], n[3], f.x), f.y);
+}
+float gap(vec3 x, vec3 y) { const vec3 d = abs(x - y); return max(d.r, max(d.g, d.b)); }
+/// The nearest and the farthest of the 4x4 depths around a place
+vec2 around(sampler2D what, vec2 uv) {
+    const vec2 size = vec2(textureSize(what, 0)), at = clamp(uv * vec2(pc.render), vec2(2.0), vec2(pc.render) - 2.0);
+    vec2 o = vec2(0.0, 9.0);
+    for (int i = 0; i < 4; i++) {
+        const vec4 g = textureGather(what, (at + vec2((i & 1) * 2 - 1, (i >> 1) * 2 - 1)) / size);
+        o = vec2(max(o.x, max(max(g.x, g.y), max(g.z, g.w))), min(o.y, min(min(g.x, g.y), min(g.z, g.w))));
+    }
+    return o;
+}
+/// What of the new frame comes to u: of the candidates around, the nearest that it really shows there and that really comes here.
+/// q: where it has it, m: its motion, d: how near it is, z: how near it was; false: none, the new frame does not show what is here
+bool from_new(vec2 u, out vec2 q, out vec2 m, out float d, out float z) {
+    const ivec2 h = clamp(ivec2(u * vec2(half_size)), ivec2(0), half_size - 1);
+    uint last = 0u;
+    d = -1.0, z = 0.0, q = u, m = vec2(0.0);
+    for (int i = 0; i < 9; i++) {
+        const int k = (i + 4) % 9;   // (the middle one first)
+        const uint w = imageLoad(from_now, clamp(h + ivec2(k % 3, k / 3) - 1, ivec2(0), half_size - 1)).r;
+        if (w == 0u || w == last || near_in(w) < d * 1.02) continue;
+        last = w;
+        vec2 v = motion_in(w);
+        for (int r = 0; r < 3; r++) {
+            const vec2 at = u - 0.5 * v;
+            if (!inside(at)) break;
+            float is, was;
+            bool own;
+            const vec2 n = moves(texel(at), at, is, was, own);
+            const bool ok = length((n - v) * vec2(pc.size)) < 1.5;
+            v = n;
+            if (!ok) continue;
+            if (is > d) d = is, z = was, m = v, q = at;
+            break;
+        }
+    }
+    return d >= 0.0;
+}
+/// The same of the frame before: what the new one hides or has out of its view
+bool from_old(vec2 u, out vec2 q, out vec2 m, out float d) {
+    const ivec2 h = clamp(ivec2(u * vec2(half_size)), ivec2(0), half_size - 1);
+    uint last = 0u;
+    d = -1.0, q = u, m = vec2(0.0);
+    for (int i = 0; i < 9; i++) {
+        const int k = (i + 4) % 9;
+        const uint w = imageLoad(from_then, clamp(h + ivec2(k % 3, k / 3) - 1, ivec2(0), half_size - 1)).r;
+        if (w == 0u || w == last || near_in(w) < d * 1.02) continue;
+        last = w;
+        const vec2 v = motion_in(w), at = u - 0.5 * v;
+        if (!inside(at)) continue;
+        const float is = texelFetch(depth_then, texel(at), 0).r, n = near_in(w);
+        if (is > n * 0.95 - 1e-4 && is < n * 1.05 + 1e-4) d = max(is, 0.0), q = at, m = v;   // (the sky is at 0)
+    }
+    return d >= 0.0;
+}
+/// The picture at u; false: neither frame shows what is there
+bool picture(vec2 u, out vec3 c, out vec3 shown) {
+    const vec2 px = 1.0 / vec2(pc.size);
+    vec2 q, m, old_q, old_m;
+    float d, z, old_d;
+    const bool is_new = from_new(u, q, m, d, z);
+    bool is_old = pc.then != 0 && from_old(u, old_q, old_m, old_d);
+    if (is_old && is_new) {
+        // (something nearer that the frame before shows: there if the new frame hides it behind something nearer still, as one leg the
+        // other, or has it out of its view; else it has gone)
+        const vec2 p = u + 0.5 * old_m;
+        is_old = old_d > d * 1.03 && (!inside(p) || texelFetch(depth, texel(p), 0).r > old_d * 1.01);
+    }
+    if (is_new && !is_old) {
+        const vec2 back = q + m;
+        // (a pixel beside something nearer has a little of it: the frame that has none is enough)
+        const bool clean_b = around(depth, q).x <= d * 1.06 + 2e-6;
+        bool clean_a = inside(back);
+        if (clean_a && pc.then != 0) {
+            const vec2 r = around(depth_then, back);
+            clean_a = r.x <= z * 1.06 + 2e-6 && r.y >= z * 0.88 - 2e-6;
+        }
+        c = textureLod(scene_b, q, 0.0).rgb, shown = vec3(0.1, 0.2, 0.9);
+        if (!clean_a) return true;
+        const vec3 a = textureLod(scene_a, back, 0.0).rgb;
+        // (a light shines on the place from elsewhere in each: the more it is taken from the frame where it is further off)
+        vec2 to;
+        const float lit_a = lit(back, 0, to), lit_b = lit(q, 2, to);
+        if (clean_b && max(lit_a, lit_b) > 0.0) {
+            const float far_a = 1.02 - lit_a, far_b = 1.02 - lit_b, a4 = far_a * far_a * far_a * far_a, b4 = far_b * far_b * far_b * far_b;
+            c = mix(c, a, a4 / (a4 + b4)), shown = vec3(0.1, 0.8, 0.8);
+            return true;
+        }
+        float k = 1.0;
+        if (clean_b) {
+            float e = 0.0;
+            for (int y = -1; y <= 1; y++)
+                for (int x = -1; x <= 1; x++) {
+                    const vec2 o = 2.0 * vec2(x, y) * px;
+                    e += gap(textureLod(scene_a, back + o, 0.0).rgb, textureLod(scene_b, q + o, 0.0).rgb);
+                }
+            k = 0.5 - 0.5 * smoothstep(0.06, 0.15, e / 9.0);
+        }
+        c = mix(c, a, k), shown = mix(shown, clean_b ? vec3(0.1, 0.8, 0.1) : vec3(0.8, 0.8, 0.1), clean_b ? 2.0 * k : 1.0);
+        return true;
+    }
+    if (is_old) c = textureLod(scene_a, old_q, 0.0).rgb, shown = vec3(0.8, 0.1, 0.1);
+    return is_old;
+}
+void main() {
+    const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, pc.size))) return;
+    const vec2 u = (vec2(g) + 0.5) / vec2(pc.size);
+    vec3 c = vec3(0.0), shown = vec3(0.9);
+    if (!picture(u, c, shown)) {
+        // (neither frame shows it: what lies behind the thing that hides it goes on there, mirrored at its edge)
+        const ivec2 h = min(g / 2, half_size - 1);
+        float least = 1e9, most = 0.0;
+        ivec2 to = ivec2(0);
+        bool found = false;
+        for (int r = 2; r < 120 && !found; r += max(1, r / 3))
+            for (int k = 0; k < 8; k++) {
+                const ivec2 way = ivec2(k == 2 || k == 6 ? 0 : k > 2 && k < 6 ? -1 : 1, k == 0 || k == 4 ? 0 : k < 4 ? 1 : -1), p = h + way * r;
+                if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, half_size))) continue;
+                const uint a = imageLoad(from_then, p).r, b = imageLoad(from_now, p).r;
+                if ((a | b) == 0u) continue;
+                const float n = b != 0u ? near_in(b) : near_in(a);
+                most = max(most, n);
+                if (n < least) least = n, to = way * r, found = found || n < most * 0.93;
+            }
+        vec3 s;
+        const vec2 way = 2.0 * vec2(to) / vec2(pc.size);
+        if (!picture(clamp(u + 2.0 * way, vec2(0.0), vec2(1.0)), c, s) && !picture(u + way, c, s) && !picture(u + 1.1 * way, c, s)) {
+            const uint w = imageLoad(from_now, clamp(h + to, ivec2(0), half_size - 1)).r;
+            c = textureLod(scene_b, clamp(u + way - 0.5 * motion_in(w), vec2(0.0), vec2(1.0)), 0.0).rgb;
+        }
+    }
+    // (and its glow where the light is halfway: what the new frame has more there than the frame before has of the same place)
+    vec2 by;
+    const float near = lit(u, 1, by);
+    if (near > 0.0) {
+        const vec2 p = u - 0.5 * by;
+        float d, z;
+        bool own;
+        if (inside(p)) {
+            const vec2 m = moves(texel(p), p, d, z, own), back = p + m;
+            vec2 o;
+            if (!own && inside(back)) {
+                const vec2 r = pc.then != 0 ? around(depth_then, back) : vec2(z);
+                if (r.x <= z * 1.06 + 2e-6 && r.y >= z * 0.88 - 2e-6) {
+                    const float k = smoothstep(0.0, 0.25, near) * (1.0 - smoothstep(0.2, 0.6, lit(back, 0, o)));
+                    c += k * clamp(textureLod(scene_b, p, 0.0).rgb - textureLod(scene_a, back, 0.0).rgb, vec3(0.0), vec3(0.8));
+                }
+            }
+        }
+    }
+    if (pc.mode == 2) c = mix(c, shown, 0.3);
+    imageStore(made, g, vec4(c, 1.0));
+}
+#endif

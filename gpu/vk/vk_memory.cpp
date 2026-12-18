@@ -67,6 +67,7 @@ extern "C" int hos_oot_menu_open(void);   // (2026-12-02, IMPORT_EVICT_FIX: host
 extern "C" int hos_oot_menu_pages(void);  // (2026-12-03, MC1: that, or a page opened from it: the save files' lists)
 #ifdef __PROSPERO__
 extern "C" int hos_ps5_commit_now(void* addr, size_t size);   // (host/ps5/win32_ps5.c)
+extern "C" void hos_ps5_unpin_later(const void* addr, size_t size);   // (PIN1: its counterpart, 10 s after an import's memory is freed)
 extern "C" uint64_t hos_ps5_direct_room(void);                // (host/ps5/win32_ps5.c: the title's free direct memory)
 extern "C" int hos_ps5_mem_emergency(void);                   // (host/ps5/win32_ps5.c: the memory guard's emergency)
 namespace mkwvk {
@@ -461,6 +462,32 @@ bool import_dma_buf(uint64_t lo, uint64_t hi, Pool& p) {
 }
 #endif
 
+/// (2026-12-17, PIN1) An import's memory freed, and on the console the guest units it held let go (host/ps5/win32_ps5.c): every free of
+/// an import's memory comes here. The range is the one import_pool held, whatever became of the pool's own since
+#ifdef __PROSPERO__
+std::mutex import_pins_mu;
+std::unordered_map<VkDeviceMemory, std::pair<uint8_t*, size_t>> import_pins;
+struct ImportPin {   // (held from its commit on; let go unless the import was made)
+    uint8_t* ptr;
+    size_t bytes;
+    bool made = false;
+    ~ImportPin() { if (!made) hos_ps5_unpin_later(ptr, bytes); }
+};
+#endif
+void free_import(VkDeviceMemory m) {
+    if (!m) return;
+#ifdef __PROSPERO__
+    std::pair<uint8_t*, size_t> held{};
+    {   // (before the free: the handle may be another import's right after it)
+        std::lock_guard lk(import_pins_mu);
+        if (const auto it = import_pins.find(m); it != import_pins.end()) held = it->second, import_pins.erase(it);
+    }
+#endif
+    vkFreeMemory(dev.device, m, nullptr);
+#ifdef __PROSPERO__
+    if (held.second) hos_ps5_unpin_later(held.first, held.second);
+#endif
+}
 bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
     import_cooling = false;
     import_result = VK_SUCCESS;
@@ -498,6 +525,7 @@ bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
                                      getenv("RX_VK_WATCH_CPU") || getenv("RX_VK_VERIFY_DIM");
 #ifdef __PROSPERO__   // (PS5: backed now whatever the size: large commits are otherwise left to first touch, host/ps5/win32_ps5.c)
     hos_ps5_commit_now(ptr, (size_t)bytes);
+    ImportPin pin{ptr, (size_t)bytes};
 #endif
     if (page_watches || VirtualAlloc(ptr, (SIZE_T)bytes, MEM_COMMIT, PAGE_READWRITE) != ptr)
         for (uint8_t* q = ptr; q < ptr + bytes;) {
@@ -568,6 +596,13 @@ bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
         import_remember_failure(lo, hi);
         return false;
     }
+#ifdef __PROSPERO__
+    {
+        std::lock_guard lk(import_pins_mu);
+        import_pins[p.memory] = {ptr, (size_t)bytes};
+    }
+    pin.made = true;
+#endif
     VkBufferDeviceAddressInfo da{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     da.buffer = p.buffer;
     p.address = vkGetBufferDeviceAddress(dev.device, &da);
@@ -3660,7 +3695,7 @@ void bg_drain() {
         auto imp = imported.find(lo);
         if (imp != imported.end() && imp->second.hi >= p.hi) {
             destroy_import_buffer(p.buffer);
-            vkFreeMemory(dev.device, p.memory, nullptr);
+            free_import(p.memory);
             for (VkDeviceMemory m : p.pieces) vkFreeMemory(dev.device, m, nullptr);
             continue;
         }
@@ -3678,7 +3713,7 @@ void bg_drain() {
         if (overlap) {
             st_prefetch_dropped++;
             destroy_import_buffer(p.buffer);
-            vkFreeMemory(dev.device, p.memory, nullptr);
+            free_import(p.memory);
             for (VkDeviceMemory m : p.pieces) vkFreeMemory(dev.device, m, nullptr);
             continue;
         }
@@ -5276,7 +5311,6 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
         if (!host->gpu_ptr(gpu, &avail) || avail < size) return {};
         guest = host->gpu_guest(gpu);
     }
-    memory_census_buffer(guest, size);   // (IC1)
     // (the same read, while that stamp still stands: the buffer and the offset are the ones found before. a miss
     // runs the lookup below, including a mirror sync, and remembers what it returned. a write is not remembered)
     auto remember = [&](BufferRef ref) {
@@ -5286,8 +5320,13 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
     };
     if (!written) {
         const BindMemo& m = bind_memo()[bind_slot(guest, size)];
+        // (DREUSE1: the census once per range this thread remembers, not at each bind: a range to its pool's end is up to 16,384
+        // blocks, walked for every draw and dispatch that binds it)
+        if (m.guest != guest || m.size != size) memory_census_buffer(guest, size);   // (IC1)
         if (bind_memo_hit(guest, size, gpu_bind_stamp(), m.guest, m.size, m.stamp, m.ref.buffer != VK_NULL_HANDLE))
             return m.ref;
+    } else {
+        memory_census_buffer(guest, size);
     }
     // (a read binding of a pool this thread found before and whose mirror is in use this submission or that has none,
     // without the lock: every thread's, the replay thread's too (each draw binds several uniform buffers: the pool's
@@ -5413,6 +5452,34 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
     return remember({p->mirror, off, size, p->mirror_address ? p->mirror_address + off : 0});
 }
 
+// ---- (2026-12-16, DREUSE1) what the draws kept between frames ask (vk_internal.h) ----
+bool memory_mirrors_on() { return mirror_on(); }
+uint64_t memory_pool_generations() {
+    return pools_gen.load(std::memory_order_relaxed) ^ (guest_pools_gen.load(std::memory_order_relaxed) * 0x9E3779B97F4A7C15ull);
+}
+void memory_pool_use(void* pool) {
+    Pool* p = static_cast<Pool*>(pool);
+    if (p->last_value < mem_rec_value) p->last_value = mem_rec_value;
+    if (p->last_play < mem_play_value) p->last_play = mem_play_value;
+    note_in_place_read(!mirror_upload);
+}
+bool memory_read_range(uint64_t gpu, uint64_t size, BufferRef* out) {
+    if (gpu >= (1ull << 40) || !size) return false;
+    const TlPool& tl = tl_pools()[(gpu >> 16) & 1023];
+    if (!tl.p || tl.gen != pools_gen.load(std::memory_order_relaxed) || gpu < tl.p->lo || gpu > tl.p->hi || size > tl.p->hi - gpu) return false;
+    memory_pool_use(tl.p);
+    const uint64_t off = gpu - tl.p->lo;
+    *out = {tl.p->buffer, off, size, tl.p->address ? tl.p->address + off : 0};
+    return true;
+}
+void* memory_pool_holding(VkBuffer buffer, uint64_t offset, uint64_t size) {
+    ParLock plk;   // (before pools_mu, always)
+    std::lock_guard lk(pools_mu);
+    for (auto& [lo, p] : imported)
+        if (p.buffer == buffer) return offset <= p.hi - p.lo && size <= p.hi - p.lo - offset ? &p : nullptr;
+    return nullptr;
+}
+
 // ---- mirrors given back ----
 // A mirror was never freed: the retired pools' stayed (every pool remade larger, or taken in by a larger one, kept
 // its VRAM), and pools the game no longer used kept theirs until the mirrors' budget was full; the pools after that
@@ -5448,7 +5515,7 @@ void reap_mirrors() {   // (pools_mu held)
     }
     while (!dead_imports.empty() && dead_imports.front().value <= mem_completed) {
         destroy_import_buffer(dead_imports.front().buffer);
-        vkFreeMemory(dev.device, dead_imports.front().memory, nullptr);
+        free_import(dead_imports.front().memory);
         for (VkDeviceMemory m : dead_imports.front().pieces) vkFreeMemory(dev.device, m, nullptr);
         st_retired_imports_freed++, st_retired_import_bytes_freed += dead_imports.front().bytes;
         dead_import_bytes -= std::min(dead_import_bytes, dead_imports.front().bytes);
@@ -5747,7 +5814,7 @@ void imports_give_back() {   // (pools_mu held)
         Pool& p = evicted_pools.front().mapped();
         evicted_import_bytes -= std::min(evicted_import_bytes, p.hi - p.lo);
         destroy_import_buffer(p.buffer);
-        vkFreeMemory(dev.device, p.memory, nullptr);
+        free_import(p.memory);
         for (VkDeviceMemory m : p.pieces) vkFreeMemory(dev.device, m, nullptr);   // (a pool imported as several dma-bufs)
         evicted_pools.pop_front();
     }
@@ -5810,7 +5877,7 @@ void imports_give_back() {   // (pools_mu held)
         ps5_direct_mode = true;
         static const uint64_t p_line = getenv("RX_VK_IMPORT_PRESSURE_MB")
                                            ? (uint64_t)std::max(0, atoi(getenv("RX_VK_IMPORT_PRESSURE_MB"))) << 20
-                                           : ps5_tex_reserve();
+                                           : ps5_tex_reserve() + (256ull << 20);   // (PIN1: 768 before; an import costs little now, GRANT1)
         ps5_line = p_line;
         static const bool logged_ps5 = [&] {
             logf("vk: PS5 live-import eviction gated on free direct RAM < %llu MB (idle > 6000 play submits, paused in menus; "
@@ -5966,7 +6033,7 @@ bool mirrors_trim() {   // (pools_mu held; true when one was trimmed: its parts 
         if (!import_pool(r.lo, r.hi, np)) {
             for (Pool& m : made) {
                 destroy_import_buffer(m.buffer);
-                vkFreeMemory(dev.device, m.memory, nullptr);
+                free_import(m.memory);
                 for (VkDeviceMemory piece : m.pieces) vkFreeMemory(dev.device, piece, nullptr);
             }
             pick->dead_since = mirror_epoch;   // (not again for a while)

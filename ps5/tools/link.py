@@ -103,6 +103,7 @@ def main():
               os.path.join(lib, "libc++abi.a"), os.path.join(lib, "libunwind.a"), builtins, platform, "--end-group"]
     flags = ["--wrap=pthread_create", "--wrap=pthread_join", "--wrap=pthread_detach", "--wrap=fclose", "--wrap=fflush"]
     flags.append("--wrap=radv_ps5_sleep_us")   # (WS1: host/ps5/win32_ps5.c, RADV_PS5_WAIT_SLEEP_US)
+    flags.append("--wrap=radv_ps5_memory_grant_gpu")   # (GRANT1: host/ps5/win32_ps5.c)
     for name in ("malloc", "calloc", "realloc", "free", "posix_memalign", "aligned_alloc", "memalign", "malloc_usable_size",
                  "reallocf", "reallocarray", "getline", "getdelim"):
         flags.append("--wrap=" + name)

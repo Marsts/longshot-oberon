@@ -827,6 +827,37 @@ struct PodPushConstants { VkCommandBuffer cb; VkPipelineLayout layout; VkShaderS
 struct PodBindVertexBuffers2 { VkCommandBuffer cb; uint32_t first, n; uint8_t has_bufs, has_offs, has_sizes, has_strides; };
 struct PodCountArray { VkCommandBuffer cb; uint32_t n; uint8_t has_data; };
 struct PodFirstCountArray { VkCommandBuffer cb; uint32_t first, n; uint8_t has_data; };
+// (2026-12-17, PUSHPOD1; Longshot #4025) The descriptors pushed for a draw, the most frequent call after the draw itself, as plain
+// packets: a header, the writes, then their infos one after another, copied once. Before, each went through the general encoder, an
+// allocation for the writes and one for each info. RX_VK_RECORDER_FAST=0 turns these off with the others
+struct PodPushDescriptorSet { VkCommandBuffer cb; VkPipelineLayout layout; VkPipelineBindPoint bp; uint32_t set, n, ptr_mask; };
+struct PodWriteDesc { uint32_t dstBinding, dstArrayElement, descriptorCount; VkDescriptorType descriptorType; };
+struct PodPushDescriptorTemplate { VkCommandBuffer cb; VkDescriptorUpdateTemplate tpl; VkPipelineLayout layout; uint32_t set, size; };
+static_assert(sizeof(PodPushDescriptorSet) % 8 == 0 && sizeof(PodWriteDesc) % 8 == 0 && sizeof(PodPushDescriptorTemplate) % 8 == 0);
+/// Which of a write's three arrays the driver reads, by its type (the other two are ignored, and left null in the copy); 0: a type
+/// the packer does not know (inline uniform blocks, acceleration structures: their data is in pNext)
+inline int write_kind(VkDescriptorType t) {
+    switch (t) {
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: return 1;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: return 2;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: return 3;
+    default: return 0;
+    }
+}
+inline size_t write_info_size(int kind) {
+    return kind == 1 ? sizeof(VkDescriptorImageInfo) : kind == 2 ? sizeof(VkDescriptorBufferInfo) : sizeof(VkBufferView);
+}
+inline const void* write_info(const VkWriteDescriptorSet& w, int kind) {
+    return kind == 1 ? (const void*)w.pImageInfo : kind == 2 ? (const void*)w.pBufferInfo : (const void*)w.pTexelBufferView;
+}
 
 #ifndef RX_EXIT_DLL
 inline void dispatch_fast(const Packet* p) {
@@ -961,6 +992,29 @@ inline void dispatch_fast(const Packet* p) {
         const auto* h = reinterpret_cast<const PodFirstCountArray*>(p + 1);
         ::vkx::vkCmdSetColorWriteMaskEXT(h->cb, h->first, h->n,
                                          h->has_data ? reinterpret_cast<const VkColorComponentFlags*>(h + 1) : nullptr);
+        break;
+    }
+    case OP_vkCmdPushDescriptorSetKHR: {   // (PUSHPOD1)
+        const auto* h = reinterpret_cast<const PodPushDescriptorSet*>(p + 1);
+        const auto* wd = reinterpret_cast<const PodWriteDesc*>(h + 1);
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(wd + h->n);
+        VkWriteDescriptorSet ws[32];
+        for (uint32_t i = 0; i < h->n; i++) {
+            ws[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, wd[i].dstBinding, wd[i].dstArrayElement,
+                     wd[i].descriptorCount, wd[i].descriptorType, nullptr, nullptr, nullptr};
+            if (!(h->ptr_mask >> i & 1)) continue;
+            const int k = write_kind(wd[i].descriptorType);
+            if (k == 1) ws[i].pImageInfo = reinterpret_cast<const VkDescriptorImageInfo*>(src);
+            else if (k == 2) ws[i].pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo*>(src);
+            else ws[i].pTexelBufferView = reinterpret_cast<const VkBufferView*>(src);
+            src += (size_t)wd[i].descriptorCount * write_info_size(k);
+        }
+        ::vkx::vkCmdPushDescriptorSetKHR(h->cb, h->bp, h->layout, h->set, h->n, ws);
+        break;
+    }
+    case OP_vkCmdPushDescriptorSetWithTemplateKHR: {
+        const auto* h = reinterpret_cast<const PodPushDescriptorTemplate*>(p + 1);
+        ::vkx::vkCmdPushDescriptorSetWithTemplateKHR(h->cb, h->tpl, h->layout, h->set, static_cast<const void*>(h + 1));
         break;
     }
     default: recorder_fatal("unexpected fast_pod op");
@@ -1149,6 +1203,29 @@ struct OwnSlot {
     OwnSlot& operator=(const OwnSlot&) = delete;
 };
 
+/// (2026-12-17, PACEFREE1) The producer's reset and begin of a command buffer whose last use the GPU is past (frame generation's
+/// tail, vk_replay.cpp fg_async_tail_begin): as a slot's own (OwnSlot), without the ring's position to look at
+struct OwnTail {
+    const bool was = t_own_slot;
+    OwnTail() { t_own_slot = true; }
+    ~OwnTail() { t_own_slot = was; }
+    OwnTail(const OwnTail&) = delete;
+    OwnTail& operator=(const OwnTail&) = delete;
+};
+/// (2026-12-17, PACEFREE1) A thread that is not the ring's producer recording into a command buffer of a pool of its own: nothing in
+/// the ring names that pool, its resets, its begin and end and the calls between need nothing of the recorder (vk_replay.cpp
+/// present_image on frame generation's thread). No effect on the producer, whose calls go through the ring
+inline constinit thread_local int t_own_pool = 0;
+struct OwnPool {
+    OwnPool() { t_own_pool++; }
+    ~OwnPool() { t_own_pool--; }
+    OwnPool(const OwnPool&) = delete;
+    OwnPool& operator=(const OwnPool&) = delete;
+};
+constexpr bool own_pool_call(Bound k) {
+    return k == B_vkResetCommandPool || k == B_vkBeginCommandBuffer || k == B_vkEndCommandBuffer;
+}
+
 /// (THREAD, longshot #3328, RX_VK_RECORDER_RETIRED on) A pooled render target's image and views destroyed when a new target takes
 /// its memory by size (vk_texture.cpp pool_take_memory) without waiting for the recorder once past its ring mark.
 inline constinit thread_local bool t_retired = false;
@@ -1189,6 +1266,7 @@ inline void boundary_parts(Bound k) {
     }
     if (parts_unordered(k)) return;
     if (t_own_slot && own_slot_call(k)) return;   // (a slot's own resets: its part waited for, OwnSlot)
+    if (t_own_pool && !t_prod && own_pool_call(k)) return;   // (PACEFREE1: a pool no packet names, OwnPool)
     if (t_retired && retired_call(k)) return;   // (a pooled target's destroys, the recorder past its mark: Retired)
     if (t_settled && (k == B_vkQueuePresentKHR || k == B_vkAcquireNextImageKHR)) return;   // (the presenter: its copy's fence waited)
     if (t_dead_safe && (k == B_vkDestroyImageView || k == B_vkDestroyImage || k == B_vkDestroyBuffer ||
@@ -1362,8 +1440,8 @@ inline void settle(Bound k) {
 /// A call that is not packed (a pNext chain, an unknown descriptor type): what is held goes first, then the call itself
 template <class F>
 inline void fallback(const F& direct) {
-    if (g_mode.load(std::memory_order_relaxed) == THREAD) settle(B_FALLBACK);
-    else drain();
+    if (g_mode.load(std::memory_order_relaxed) != THREAD) drain();
+    else if (t_prod || !t_own_pool) settle(B_FALLBACK);   // (OwnPool: PACEFREE1)
     t_arena.fallbacks++;
     direct();
 }
@@ -1443,6 +1521,10 @@ struct Enc {
     }
     void begin_thread() {
         g = t_prod;
+        if (!g && t_own_pool) {   // (PACEFREE1: OwnPool: made directly, the recorder not waited for)
+            md = PASS, failed = true;
+            return;
+        }
         if (!g || par_active.load(std::memory_order_relaxed)) [[unlikely]] {
             settle(B_PAR);
             md = PASS, failed = true;
@@ -1869,30 +1951,40 @@ RX_REC_PACKER void pk_vkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout la
 }
 inline constexpr auto& rx_vkCmdPushConstants = Route<::vkx::vkCmdPushConstants, pk_vkCmdPushConstants>::call;
 
-/// Which of a write's three arrays the driver reads, by its type (the other two are ignored, and left null in the copy); 0: a type
-/// the packer does not know (inline uniform blocks, acceleration structures: their data is in pNext)
-inline int write_kind(VkDescriptorType t) {
-    switch (t) {
-    case VK_DESCRIPTOR_TYPE_SAMPLER:
-    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: return 1;
-    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: return 2;
-    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: return 3;
-    default: return 0;
-    }
-}
-
 RX_REC_PACKER void pk_vkCmdPushDescriptorSetKHR(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t set, uint32_t n,
                                          const VkWriteDescriptorSet* w) {
     for (uint32_t i = 0; i < n; i++)
         if (w[i].pNext || !write_kind(w[i].descriptorType))
             return fallback([&] { ::vkx::vkCmdPushDescriptorSetKHR(cb, bp, layout, set, n, w); });
+    if (n && n <= 32) {   // (PUSHPOD1)
+        size_t data = 0;
+        uint32_t ptr_mask = 0;
+        bool plain = true;
+        for (uint32_t i = 0; i < n; i++) {
+            const int k = write_kind(w[i].descriptorType);
+            plain &= w[i].descriptorCount <= 4096;
+            if (write_info(w[i], k)) ptr_mask |= 1u << i, data += (size_t)w[i].descriptorCount * write_info_size(k);
+        }
+        const size_t need = (sizeof(Packet) + sizeof(PodPushDescriptorSet) + (size_t)n * sizeof(PodWriteDesc) + data + alignof(Packet) - 1) &
+                            ~(alignof(Packet) - 1);
+        Recorder* g = nullptr;
+        if (Packet* hdr = plain ? begin_fast(g, need) : nullptr) {
+            auto* h = reinterpret_cast<PodPushDescriptorSet*>(hdr + 1);
+            *h = {cb, layout, bp, set, n, ptr_mask};
+            auto* wd = reinterpret_cast<PodWriteDesc*>(h + 1);
+            uint8_t* dst = reinterpret_cast<uint8_t*>(wd + n);
+            for (uint32_t i = 0; i < n; i++) {
+                wd[i] = {w[i].dstBinding, w[i].dstArrayElement, w[i].descriptorCount, w[i].descriptorType};
+                if (!(ptr_mask >> i & 1)) continue;
+                const int k = write_kind(w[i].descriptorType);
+                const size_t bytes = (size_t)w[i].descriptorCount * write_info_size(k);
+                std::memcpy(dst, write_info(w[i], k), bytes);
+                dst += bytes;
+            }
+            finish_fast(g, hdr, OP_vkCmdPushDescriptorSetKHR, need);
+            return;
+        }
+    }
     Enc e;
     VkWriteDescriptorSet* c = n ? e.alloc<VkWriteDescriptorSet>(n) : nullptr;
     for (uint32_t i = 0; c && i < n; i++) {   // (no memory: emit makes the direct call)
@@ -1917,6 +2009,10 @@ RX_REC_PACKER void pk_vkCmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer cb, 
     g_template_bytes = 0;
     if (!data || !n)
         return fallback([&] { ::vkx::vkCmdPushDescriptorSetWithTemplateKHR(cb, tpl, layout, set, data); });
+    if (n <= (1u << 20) && try_fast_arr(OP_vkCmdPushDescriptorSetWithTemplateKHR,   // (PUSHPOD1)
+                                        PodPushDescriptorTemplate{cb, tpl, layout, set, (uint32_t)n}, static_cast<const uint8_t*>(data),
+                                        (uint32_t)n))
+        return;
     Enc e;
     const void* c = e.dup_bytes(data, n);
     e.emit(OP_vkCmdPushDescriptorSetWithTemplateKHR,

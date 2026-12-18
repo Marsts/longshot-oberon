@@ -3034,6 +3034,7 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
         iw == rw && ih == rh && s.depth.view && s.motion.view) {
         fsr3_inputs::publish_temporal(s.color.view, s.depth.view, s.depth.image, s.motion.view, s.motion.image, rw, rh,
                                       f.jitter, fsr_cam, reset, now, cmd, reset_reason, cut_val, s.faded_near_actor);
+        if (motion) fsr3_inputs::publish_reprojection(pc.reproject, cam.jitter);   // (LSG2)
     } else if (motion && (fsr3fi::frames_wanted() || fsr3_inputs::fg_chain_wanted()) && f.motion.image) {
         const bool took = fsr3_inputs::take_motion(cmd, f.motion.image, rw, rh);
         static bool told = false;

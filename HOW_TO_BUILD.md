@@ -1,6 +1,9 @@
 # How to build Longshot Oberon
 
-This builds the PS5 title (`PPSA93339`) from **your own** game file. The release zip (`longshot-oberon-3.3.0.zip`)
+> [!IMPORTANT]
+> **kstuff and ShadowMount (ShadowMountPlus) are mandatory.** Both must be running on the console, or the title does not start.
+
+This builds the PS5 title (`PPSA93339`) from **your own** game file. The release zip (`longshot-oberon-4.0.0.zip`)
 carries the source and every tool the build needs; nothing is downloaded and nothing is installed (on macOS, Homebrew's
 compiler is used instead, see below). All three builders make the same `dist/PPSA93339` from the same zip and game file.
 
@@ -11,8 +14,8 @@ compiler is used instead, see below). All three builders make the same `dist/PPS
   SHA-256 `a6c3a78cc8eae635b70c8cf8c4871685fa1fb204279169f30efbb62ab9e98be5`.
 - **The PC:** 64-bit Linux, Windows 10/11 with WSL2 (Ubuntu), plain Windows 10/11, or Apple Silicon macOS. At least
   8 GB of memory, about 10 GB of free disk space, and 30–120 minutes.
-- **The console:** a base PS5 on a jailbroken firmware with a homebrew environment (kstuff, elfldr, ShadowMountPlus)
-  and an FTP server.
+- **The console:** a base PS5 on a jailbroken firmware, with **kstuff and ShadowMount (ShadowMountPlus) running: both are
+  mandatory**. Also elfldr and an FTP server.
 
 If builds fail in random places, test the PC's memory (MemTest86) and turn off XMP/EXPO before trusting a build.
 
@@ -22,9 +25,9 @@ Unzip **inside Linux or WSL** (your Linux home folder, not a Windows drive: it b
 
 ```bash
 cd ~
-cp /mnt/c/Users/<you>/Downloads/longshot-oberon-3.3.0.zip .   # WSL: from the Windows Downloads folder
+cp /mnt/c/Users/<you>/Downloads/longshot-oberon-4.0.0.zip .   # WSL: from the Windows Downloads folder
 sudo apt install -y unzip                                       # if unzip is missing
-unzip longshot-oberon-3.3.0.zip
+unzip longshot-oberon-4.0.0.zip
 cd longshot_oberon
 bash build.sh /mnt/d/Games/oot.nup                              # a Windows path is under /mnt/<drive>/
 ```
@@ -51,7 +54,7 @@ Community-maintained and **unconfirmed/untested by the maintainer**; Linux/WSL a
 
 ```bash
 brew install llvm lld coreutils python@3.12
-unzip longshot-oberon-3.3.0.zip
+unzip longshot-oberon-4.0.0.zip
 cd longshot_oberon
 "$(brew --prefix python@3.12)/bin/python3.12" -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
@@ -76,6 +79,10 @@ The finished title is in `dist/PPSA93339`. The build resumes completed work if i
 The first start translates every shader (about 1.5 hours, once) and closes itself; start it again to play. The first
 start or two after that can show a black title screen: press a button, or close the title and start it again.
 
+**Optional, recommended (4.0.0): Lossless Scaling frame generation.** Copy your own `Lossless.dll` (from Lossless Scaling on
+Steam) to `/data/homebrew/PPSA93339/lossless/Lossless.dll`, then choose it in the in-game menu (`Touchpad + Options`):
+Graphics, **Frame generation by**. See [LOSSLESS.MD](LOSSLESS.MD). The build does not need it.
+
 ## Updating from an earlier release
 
 You **do not** need to re-extract or recompile the whole game when updating:
@@ -84,7 +91,10 @@ You **do not** need to re-extract or recompile the whole game when updating:
 2. If you unzipped into a fresh folder, move or copy your previous `work/` folder (and `oot.nup`) into the new `longshot_oberon/` folder before building.
 3. Run `build.sh` or `build.cmd` as usual. Anything unchanged (`work/lift/`, `work/assets/longshot_shaders.bin`, and compiled game chunks) is reused automatically; only changed source files, updated prompts/assets, and the link run again (usually a few minutes).
 
-On the console, keep your `cache/` folder (the shader stamp `2ad58d0865030a27` is unchanged) and your saves, and replace the rest of the title folder with the new `dist/PPSA93339`, including `longshot_env.txt`, `fonts/`, and `prompts/`. Your `longshot_options.ini` can stay. If you keep your own `longshot_env.txt`, compare it with the shipped one first: the builder leaves the one it replaced in `dist/` as `longshot_env.previous.txt`.
+4.0.0 translates the game's program to C again once (5 to 15 minutes), because one of its patches is new; the parts of it
+that did not change are not compiled again.
+
+On the console, keep your `cache/` folder (the shader stamp `2ad58d0865030a27` is unchanged) and your saves, and replace the rest of the title folder with the new `dist/PPSA93339`, including `longshot_env.txt`, `fonts/`, and `prompts/`. **Coming from a version before 3.3.0-bugfix, copy at least `eboot.bin`, `prompts/` and `fonts/` over.** Keep your `lossless/` folder if you have one. Your `longshot_options.ini` can stay. If you keep your own `longshot_env.txt`, compare it with the shipped one first: the builder leaves the one it replaced in `dist/` as `longshot_env.previous.txt`.
 
 Everything in `dist/PPSA93339` that was made from your game (`eboot.bin`, `image.bin`, `longshot_shaders.bin`,
 `prompts/`, `loading_icon.bin`) is yours alone: don't share it.
@@ -94,7 +104,7 @@ Everything in `dist/PPSA93339` that was made from your game (`eboot.bin`, `image
 ```bash
 git clone https://github.com/rimidalv333/longshot-oberon.git
 cd longshot-oberon
-unzip -q ../longshot-oberon-3.3.0.zip 'longshot_oberon/deps/*' -d /tmp/lo && mv /tmp/lo/longshot_oberon/deps .
+unzip -q ../longshot-oberon-4.0.0.zip 'longshot_oberon/deps/*' -d /tmp/lo && mv /tmp/lo/longshot_oberon/deps .
 bash build.sh /path/to/oot.nup      # or build.cmd on Windows
 ```
 

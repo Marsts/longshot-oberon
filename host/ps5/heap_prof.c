@@ -25,6 +25,8 @@
 #include <unwind.h>
 
 #include <ps5platform/heap.h>
+#include <ps5platform/kernel.h>
+#include <ps5platform/shm.h>
 
 int sceKernelUsleep(unsigned microseconds);
 void hos_ps5_klog_now(const char *fmt, ...);
@@ -216,61 +218,277 @@ static void note_free(void *p) {
     }
 }
 
+/* ---- (2026-12-17, BIGHEAP1) blocks of 16 KB to 1 MB in a heap of their own ----
+   The platform heap is dlmalloc: it gives back an arena's free top and segments with nothing in them, so one small block that stays
+   keeps the megabytes around it. The start reads and compiles 12,000 pipelines, 240,000 blocks of 16-256 KB (15 GB) made and freed
+   between the small ones that stay: 377 MB were mapped with nothing in them before play began, and never came back (test23.log: 1298
+   MB mapped, 920 in use, after an hour of areas 1884 and 1396). Those blocks come from here now: 2 MB chunks of direct memory, each
+   cut into pages of 4 KB by a bitmap, the lowest chunk with room first; a chunk with nothing left in it goes back to the title's pool
+   at the trim after next (every 10 s), at once when the memory guard asks. Anything refused here goes to the platform heap as before.
+   On from hos_ps5_heap_big_start (the switches are read by then); a block's address says whose it is, so frees need no switch.
+   HOS_PS5_BIG_HEAP=0: off */
+#define BIG_RANGE ((uintptr_t)3 << 30)
+#define BIG_CHUNK ((size_t)2 << 20)
+#define BIG_PAGE ((size_t)4096)
+#define BIG_CPAGES ((unsigned)(BIG_CHUNK / BIG_PAGE))
+#define BIG_CHUNKS ((unsigned)(BIG_RANGE / BIG_CHUNK))
+#define BIG_MIN ((size_t)16 << 10)
+#define BIG_MAX ((size_t)1 << 20)
+#define BIG_WORDS (BIG_CPAGES / 64)
+#define BIG_SPARE 4u   /* (empty chunks kept for the next blocks) */
+struct big_chunk {
+    uint64_t used[BIG_WORDS];       /* (a bit a page) */
+    uint16_t run[BIG_CPAGES];       /* (a block's pages, at its first) */
+    int64_t phys;                   /* (-1: not mapped, -2: its range lost) */
+    uint16_t free, fail;            /* (pages free; the fewest known not to fit since the last free in it) */
+    uint8_t idle;                   /* (trims it was found empty at) */
+};
+static uintptr_t big_base;
+static struct big_chunk *big_c;
+static unsigned big_top;            /* (chunks ever mapped, the highest + 1) */
+static int big_on;
+static uint64_t big_mapped, big_in_use, big_refused, big_bad;
+static pthread_mutex_t big_mu;
+
+static inline int big_owns(const void *p) {
+    const uintptr_t b = __atomic_load_n(&big_base, __ATOMIC_ACQUIRE);
+    return b && (uintptr_t)p - b < BIG_RANGE;
+}
+/* n free pages in a row in a chunk: the first of them, or -1 */
+static int big_find(const struct big_chunk *c, unsigned n) {
+    unsigned at = 0;
+    while (at + n <= BIG_CPAGES) {
+        const uint64_t w = ~c->used[at / 64] >> (at % 64);   /* (free pages from here on, in this word) */
+        if (!w) { at = (at / 64 + 1) * 64; continue; }
+        at += (unsigned)__builtin_ctzll(w);
+        unsigned k = 0;                                      /* (how far it stays free) */
+        while (k < n && at + k < BIG_CPAGES) {
+            const unsigned b = (at + k) % 64;
+            const uint64_t u = c->used[(at + k) / 64] >> b;
+            if (u) { k += (unsigned)__builtin_ctzll(u); break; }
+            k += 64 - b;
+        }
+        if (k >= n && at + n <= BIG_CPAGES) return (int)at;
+        at += k + 1;
+    }
+    return -1;
+}
+static void big_mark(struct big_chunk *c, unsigned at, unsigned n, int on) {
+    while (n) {
+        const unsigned b = at % 64, k = n < 64 - b ? n : 64 - b;
+        const uint64_t m = (k == 64 ? ~0ull : ((1ull << k) - 1)) << b;
+        if (on) c->used[at / 64] |= m;
+        else c->used[at / 64] &= ~m;
+        at += k, n -= k;
+    }
+}
+static int big_map(unsigned i) {   /* (big_mu held) */
+    struct big_chunk *c = &big_c[i];
+    int64_t phys = 0;
+    if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), BIG_CHUNK, BIG_CHUNK, PS5_KERNEL_DIRECT_TYPE_CPU, &phys) &&
+        sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), BIG_CHUNK, 64u << 10, PS5_KERNEL_DIRECT_TYPE_CPU, &phys))
+        return 0;
+    void *const want = (void *)(big_base + (uintptr_t)i * BIG_CHUNK);
+    void *at = want;
+    if (sceKernelMapDirectMemory(&at, BIG_CHUNK, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE, PS5_KERNEL_MAP_FIXED, phys,
+                                 64u << 10) || at != want) {
+        sceKernelReleaseDirectMemory(phys, BIG_CHUNK);
+        return 0;
+    }
+    memset(c->used, 0, sizeof c->used);
+    c->phys = phys, c->free = BIG_CPAGES, c->fail = BIG_CPAGES + 1, c->idle = 0;
+    if (i >= big_top) big_top = i + 1;
+    big_mapped += BIG_CHUNK;
+    return 1;
+}
+static void *big_alloc(size_t bytes) {
+    const unsigned n = (unsigned)((bytes + BIG_PAGE - 1) / BIG_PAGE);
+    void *p = NULL;
+    pthread_mutex_lock(&big_mu);
+    int hole = -1;
+    for (unsigned i = 0; i <= big_top && i < BIG_CHUNKS && !p; i++) {
+        struct big_chunk *c = &big_c[i];
+        if (c->phys < 0) {
+            if (c->phys == -1 && hole < 0) hole = (int)i;
+            continue;
+        }
+        if (c->free < n || c->fail <= n) continue;
+        const int at = big_find(c, n);
+        if (at < 0) { c->fail = (uint16_t)n; continue; }
+        p = (void *)(big_base + (uintptr_t)i * BIG_CHUNK + (uintptr_t)at * BIG_PAGE);
+        big_mark(c, (unsigned)at, n, 1), c->run[at] = (uint16_t)n, c->free -= (uint16_t)n, c->idle = 0;
+    }
+    if (!p && hole >= 0 && big_map((unsigned)hole)) {
+        struct big_chunk *c = &big_c[hole];
+        p = (void *)(big_base + (uintptr_t)hole * BIG_CHUNK);
+        big_mark(c, 0, n, 1), c->run[0] = (uint16_t)n, c->free -= (uint16_t)n;
+    }
+    if (p) big_in_use += (uint64_t)n * BIG_PAGE;
+    else big_refused++;
+    pthread_mutex_unlock(&big_mu);
+    return p;
+}
+/* a block's chunk and first page; its pages, 0 when the address is no block's */
+static unsigned big_at(const void *p, struct big_chunk **c, unsigned *at) {
+    const uintptr_t o = (uintptr_t)p - big_base;
+    *c = &big_c[o / BIG_CHUNK], *at = (unsigned)(o % BIG_CHUNK / BIG_PAGE);
+    return o % BIG_PAGE || (*c)->phys < 0 ? 0 : (*c)->run[*at];
+}
+static void big_free(void *p) {
+    struct big_chunk *c;
+    unsigned at;
+    pthread_mutex_lock(&big_mu);
+    const unsigned n = big_at(p, &c, &at);
+    if (n) {
+        big_mark(c, at, n, 0), c->run[at] = 0, c->free += (uint16_t)n, c->fail = BIG_CPAGES + 1;
+        big_in_use -= (uint64_t)n * BIG_PAGE;
+    } else big_bad++;
+    pthread_mutex_unlock(&big_mu);
+}
+static size_t big_size(const void *p) {   /* (the caller's own block: nobody else changes its size) */
+    struct big_chunk *c;
+    unsigned at;
+    return (size_t)big_at(p, &c, &at) * BIG_PAGE;
+}
+static inline int big_wants(size_t n) { return n >= BIG_MIN && n <= BIG_MAX && __atomic_load_n(&big_on, __ATOMIC_ACQUIRE); }
+/* empty chunks back to the title's pool: those found empty at two trims, past BIG_SPARE; now: all of them */
+void hos_ps5_heap_trim_all(int now) {
+    ps5_heap_trim();
+    if (!__atomic_load_n(&big_base, __ATOMIC_ACQUIRE)) return;
+    unsigned spare = 0;
+    for (unsigned i = 0; i < big_top; i++) {
+        pthread_mutex_lock(&big_mu);   /* (a chunk at a time: an allocation waits for one unmapping at most) */
+        struct big_chunk *c = &big_c[i];
+        if (c->phys >= 0 && c->free == BIG_CPAGES && (now || (spare++ >= BIG_SPARE && ++c->idle >= 2))) {
+            void *const want = (void *)(big_base + (uintptr_t)i * BIG_CHUNK);
+            void *at = want;
+            const int64_t phys = c->phys;
+            if (sceKernelMunmap(want, BIG_CHUNK) == 0) {
+                c->phys = sceKernelReserveVirtualRange(&at, BIG_CHUNK, PS5_KERNEL_MAP_FIXED, 64u << 10) == 0 && at == want ? -1 : -2;
+                sceKernelReleaseDirectMemory(phys, BIG_CHUNK);
+                big_mapped -= BIG_CHUNK;
+            }
+        }
+        pthread_mutex_unlock(&big_mu);
+    }
+}
+void hos_ps5_heap_big_start(void) {
+    const char *e = getenv("HOS_PS5_BIG_HEAP");
+    if (e && *e == '0') return;
+    void *base = NULL;
+    big_c = ps5w_calloc(BIG_CHUNKS, sizeof *big_c);
+    if (!big_c || pthread_mutex_init(&big_mu, NULL) != 0 || ps5_vrange_reserve(BIG_RANGE, NULL, BIG_CHUNK, &base) != 0 || !base) {
+        hos_ps5_klog_now("[ps5] large blocks' heap: off (its range not reserved)");
+        return;
+    }
+    for (unsigned i = 0; i < BIG_CHUNKS; i++) big_c[i].phys = -1;
+    __atomic_store_n(&big_base, (uintptr_t)base, __ATOMIC_RELEASE);
+    __atomic_store_n(&big_on, 1, __ATOMIC_RELEASE);
+    hos_ps5_klog_now("[ps5] large blocks' heap: on, 16 KB to 1 MB, apart from the small ones (BIGHEAP1, HOS_PS5_BIG_HEAP=0: off)");
+}
+
 /* ---- the wraps every malloc, free, operator new and delete of the title reaches (PS5_Vulkan tools/radv-link.sh) ---- */
 void *__wrap_malloc(size_t n) {
-    void *p = ps5w_malloc(n);
+    void *p = big_wants(n) ? big_alloc(n) : NULL;   /* (BIGHEAP1) */
+    if (!p) p = ps5w_malloc(n);
     note_alloc(p, n);
     return p;
 }
 void *__wrap_calloc(size_t count, size_t n) {
-    void *p = ps5w_calloc(count, n);
+    void *p = NULL;
+    size_t all;
+    if (!__builtin_mul_overflow(count, n, &all) && big_wants(all) && (p = big_alloc(all))) memset(p, 0, all);
+    if (!p) p = ps5w_calloc(count, n);
     note_alloc(p, count * n);
     return p;
 }
+/* (BIGHEAP1) a block of the large heap, or one of the platform's growing into it */
+static void *moved_realloc(void *old, size_t n) {
+    const int big = big_owns(old);
+    if (!big && !(old && big_wants(n) && ps5_heap_owns(old))) {
+        void *p = !old && big_wants(n) ? big_alloc(n) : NULL;
+        return p ? p : ps5w_realloc(old, n);
+    }
+    const size_t had = big ? big_size(old) : ps5w_malloc_usable_size(old);
+    if (big && !n) return big_free(old), NULL;
+    if (big && n <= had && n > had / 2) return old;
+    if (!big && n <= had) return ps5w_realloc(old, n);
+    void *p = big_wants(n) ? big_alloc(n) : NULL;
+    if (!p) {
+        if (!big) return ps5w_realloc(old, n);
+        if (!(p = ps5w_malloc(n))) return NULL;
+    }
+    memcpy(p, old, had < n ? had : n);
+    if (big) big_free(old);
+    else ps5w_free(old);
+    return p;
+}
 void *__wrap_realloc(void *old, size_t n) {
-    void *p = ps5w_realloc(old, n);
+    void *p = moved_realloc(old, n);
     if (p || !n) note_free(old);   /* (refused: the old block is still the caller's) */
     note_alloc(p, n);
     return p;
 }
 void __wrap_free(void *p) {
     note_free(p);
+    if (big_owns(p)) return big_free(p);
     ps5w_free(p);
 }
 int __wrap_posix_memalign(void **out, size_t alignment, size_t n) {
-    const int r = ps5w_posix_memalign(out, alignment, n);
+    int r = 0;
+    void *const b = alignment >= sizeof(void *) && alignment <= BIG_PAGE && !(alignment & (alignment - 1)) && big_wants(n) ? big_alloc(n) : NULL;
+    if (b) *out = b;
+    else r = ps5w_posix_memalign(out, alignment, n);
     if (!r) note_alloc(*out, n);
     return r;
 }
 void *__wrap_aligned_alloc(size_t alignment, size_t n) {
-    void *p = ps5w_aligned_alloc(alignment, n);
+    void *p = alignment <= BIG_PAGE && big_wants(n) ? big_alloc(n) : NULL;
+    if (!p) p = ps5w_aligned_alloc(alignment, n);
     note_alloc(p, n);
     return p;
 }
 void *__wrap_memalign(size_t alignment, size_t n) {
-    void *p = ps5w_memalign(alignment, n);
+    void *p = alignment <= BIG_PAGE && big_wants(n) ? big_alloc(n) : NULL;
+    if (!p) p = ps5w_memalign(alignment, n);
     note_alloc(p, n);
     return p;
 }
-size_t __wrap_malloc_usable_size(void *p) { return ps5w_malloc_usable_size(p); }
+size_t __wrap_malloc_usable_size(void *p) { return big_owns(p) ? big_size(p) : ps5w_malloc_usable_size(p); }
 void *__wrap_reallocf(void *old, size_t n) {
-    void *p = ps5w_reallocf(old, n);
+    void *p = moved_realloc(old, n);
+    if (!p && old && n) {   /* (refused: the old block goes all the same) */
+        if (big_owns(old)) big_free(old);
+        else ps5w_free(old);
+    }
     note_free(old);   /* (refused, reallocf frees it all the same) */
     note_alloc(p, n);
     return p;
 }
 void *__wrap_reallocarray(void *old, size_t count, size_t n) {
-    void *p = ps5w_reallocarray(old, count, n);
+    size_t all;
+    void *p = __builtin_mul_overflow(count, n, &all) ? (errno = ENOMEM, (void *)NULL) : moved_realloc(old, all);
     if (p) note_free(old), note_alloc(p, count * n);
     return p;
 }
+/* (BIGHEAP1) the platform's getline grows the caller's buffer itself: one of the large heap's goes over to the platform's first */
+static void line_home(char **line, size_t *cap) {
+    if (!line || !*line || !big_owns(*line)) return;
+    const size_t had = big_size(*line);
+    char *p = ps5w_malloc(had);
+    if (p) memcpy(p, *line, had);
+    big_free(*line);
+    *line = p, *cap = p ? had : 0;
+}
 ssize_t __wrap_getline(char **line, size_t *cap, FILE *f) {
+    line_home(line, cap);
     char *old = line ? *line : NULL;
     const ssize_t r = ps5w_getline(line, cap, f);
     if (line && *line != old) note_free(old);
     return r;
 }
 ssize_t __wrap_getdelim(char **line, size_t *cap, int delim, FILE *f) {
+    line_home(line, cap);
     char *old = line ? *line : NULL;
     const ssize_t r = ps5w_getdelim(line, cap, delim, f);
     if (line && *line != old) note_free(old);
@@ -286,6 +504,17 @@ static void *heap_report(void *arg) {
         struct ps5_heap_stats st;
         memset(&st, 0, sizeof st);
         ps5_heap_stats(&st);
+        {   /* (who has the title's memory, one line a minute) */
+            extern uint64_t radv_ps5_allocated_bytes;
+            uint64_t hos_ps5_direct_room(void), hos_ps5_guest_committed(void);
+            hos_ps5_klog_now("[ps5] memory: %llu MiB free; the game's pages %llu, the driver's buffers %llu; heap %llu mapped, %llu in "
+                             "use; large blocks' heap %llu mapped, %llu in use (%llu refused, %llu bad frees; BIGHEAP1)",
+                             (unsigned long long)(hos_ps5_direct_room() >> 20), (unsigned long long)(hos_ps5_guest_committed() >> 20),
+                             (unsigned long long)(__atomic_load_n(&radv_ps5_allocated_bytes, __ATOMIC_RELAXED) >> 20),
+                             (unsigned long long)(st.mapped_bytes >> 20), (unsigned long long)(st.in_use_bytes >> 20),
+                             (unsigned long long)(big_mapped >> 20), (unsigned long long)(big_in_use >> 20),
+                             (unsigned long long)big_refused, (unsigned long long)big_bad);
+        }
         int64_t live[SITES], all = 0;
         for (unsigned i = 0; i < SITES; i++) {
             live[i] = sites[i].used ? __atomic_load_n(&sites[i].live, __ATOMIC_RELAXED) : 0;
@@ -370,6 +599,11 @@ static void *heap_report(void *arg) {
 void hos_ps5_heap_prof_start(void) {
     const char *e = getenv("HOS_PS5_HEAP_PROF");
     if (e && *e == '0') return;
+    {   /* (STATS0, 2026-12-16) nobody reads it while the log is quiet (HOS_KLOG=0, the shipped setting): no samples, no walk of the
+           program records every minute. HOS_PS5_HEAP_PROF=1 keeps it on */
+        extern volatile int hos_klog_quiet;
+        if (hos_klog_quiet && !e) return;
+    }
     const char *kb = getenv("HOS_PS5_HEAP_PROF_KB"), *sec = getenv("HOS_PS5_HEAP_PROF_SEC");
     if (kb && atoi(kb) >= 16) interval = (uint64_t)atoi(kb) << 10, g_left = (int64_t)interval;
     const unsigned every = sec && atoi(sec) >= 5 ? (unsigned)atoi(sec) : 60;

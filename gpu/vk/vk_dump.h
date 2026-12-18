@@ -13,6 +13,8 @@ extern bool dump_armed;
 inline bool dump_on() { return dump_armed; }
 /// The number the next step's dump gets (draws logged before it are in it)
 int dump_seq();
+/// The folder the frame being dumped goes to (FRAMECMP1: its draws' buffers beside its pictures)
+const char* dump_folder();
 /// A present (the count so far): arms the dump of the frame after it, or ends the one before
 void dump_present(int64_t presents);
 /// Asks for a dump of the frame after that present (RX_VK_DUMP_BLACK: a shot with a black region)
@@ -23,6 +25,15 @@ void dump_image(VkCommandBuffer cmd, Texture* tex, uint32_t level, uint32_t laye
 /// 32-bit words counted and the first ones listed (RX_VK_DUMP_SSBO=<prog>,...: the storage buffers of those programs'
 /// dispatches, as the GPU has them before the dispatch and after it)
 void dump_buffer(VkCommandBuffer cmd, VkBuffer src, VkDeviceSize off, VkDeviceSize n, const char* what);
+/// (GPUTRUTH1) Records the copy of [off, off + n) of a buffer, whole, as the GPU has it at this point of the frame (outside a
+/// pass): written to <folder>/gpu.bin after a 64-byte head (what it is, as dump_range's caller numbers it). False: no room
+struct DumpRange {
+    uint32_t magic = 0x52555047u, step = 0, frame = 0, draw = 0, kind = 0, slot = 0;   // ("GPUR")
+    uint64_t prog = 0, addr = 0, off = 0, range = 0;
+    uint32_t bytes = 0, pad = 0;
+};
+static_assert(sizeof(DumpRange) == 64);
+bool dump_range(VkCommandBuffer cmd, VkBuffer src, DumpRange head);
 /// Copies were recorded into the submission being made (it has to complete before dump_write)
 bool dump_pending();
 /// Writes and frees the copies (their submission completed)
