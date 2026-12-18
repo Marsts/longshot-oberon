@@ -24,7 +24,7 @@ installed by the PS5_Vulkan dependency setup. The upstream script needs the matc
 PS5_Mesa remote.
 
 ```bash
-git clone https://github.com/rimidalv333/longshot-oberon.git
+git clone --branch ps5-build31-hdr10-4.0.0 https://github.com/Marsts/longshot-oberon.git
 git clone https://github.com/mihawk-99/PS5_Vulkan.git
 git -C PS5_Vulkan checkout 7f492b4c6f67a4e8c8c67a4272cfeef22abea9cc
 git -C PS5_Vulkan am "$PWD/longshot-oberon/ps5/patches/PS5_Vulkan"/*.patch
@@ -46,6 +46,12 @@ cd ../longshot-oberon
 export RADV_ARCHIVE="$PWD/../PS5_Vulkan/.deps/native/radv-release/lib/libvulkan_radeon.ps5.a"
 bash build.sh "/path/to/your/own/oot.nup"
 ```
+
+For a 4.0.0 update, keep the previous checkout's `work/` folder and your own `oot.nup`. Put the 4.0.0 release's matching
+`deps/` into this source checkout as described in [`HOW_TO_BUILD.md`](../../HOW_TO_BUILD.md), then run the same build. The
+4.0.0 builder reuses unchanged lifted files and compiled objects; it re-lifts the game's program once (about 5–15 minutes),
+then recompiles changed files and relinks. The console's shader-cache stamp is unchanged, so keep the existing `cache/`
+folder and it should not translate the shaders again.
 
 The complete title build necessarily reads a user's own supported game dump; the command above only names its local
 path. No game data belongs in this repository or in a pull request. To use a source checkout rather than a release tree,
