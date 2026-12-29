@@ -9,6 +9,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kit
+import source_files
 import toolchain
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,7 +28,7 @@ def sources():
         out += [os.path.join(dp, f) for f in fn if f.endswith(".cpp")]
     for dp, _, fn in os.walk(os.path.join(VK, "sirit", "src")):
         out += [os.path.join(dp, f) for f in fn if f.endswith(".cpp")]
-    out += [os.path.join(VK, f) for f in os.listdir(VK) if f.endswith(".cpp")]
+    out += source_files.paths(VK, ".cpp")   # (SF1)
     return sorted(out)
 
 

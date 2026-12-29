@@ -576,4 +576,8 @@ void hos_sdl_rumble_hd(int side, const float value[4]) {
     AcquireSRWLockExclusive(&hd_lock);
     memcpy(hd_values[side & 1], value, sizeof hd_values[0]);
     ReleaseSRWLockExclusive(&hd_lock);
+#ifdef __PROSPERO__
+    void hos_ps5_feel_value(int side, const float v[4]);   /* (HAP1: ps5/pad_feel.c) */
+    hos_ps5_feel_value(side, value);
+#endif
 }

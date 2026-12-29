@@ -627,7 +627,11 @@ bool take_motion(VkCommandBuffer cmd, VkImage motion, uint32_t width, uint32_t h
 
 bool share_with_temporal() {
     static const bool on = env_switch("RX_VK_FSR3_SHARE_INPUTS") != 0;
-    return on && !fsr3_wanted() && fsr3_on_chain() && temporal_wanted() && temporal_mode() == upscaler_rows::FSR3;
+    const int mode = temporal_mode();
+#ifdef __PROSPERO__
+    if (upscaler_rows::is_fsr4(mode)) return on && !fsr3_wanted() && fsr3_on_chain();   // (F4L1: the console's FSR 4 is given the same depth and motion)
+#endif
+    return on && !fsr3_wanted() && fsr3_on_chain() && mode == upscaler_rows::FSR3;
 }
 
 bool async_safe() {

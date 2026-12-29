@@ -146,6 +146,15 @@ static int state_text(uint64_t mgr, uint32_t hash, char buf[64]) {
     return 1;
 }
 
+static int state_number(uint64_t mgr, int kind, uint32_t hash, int64_t *v);
+/* (2026-12-28, HAP1: host/ps5/pad_feel.c) The hero's hearts, in quarters: how many he has and how many he can have. 0: there is no game yet */
+int hos_game_life(int *life, int *max) {
+    const uint64_t mgr = state_u64(state_u64(STATE_GAMEDATA_SLOT));
+    int64_t have, most;
+    if (!mgr || !state_number(mgr, KIND_INT, STATE_LIFE, &have) || !state_number(mgr, KIND_INT, STATE_MAX_LIFE, &most)) return 0;
+    *life = (int)have, *max = (int)most;
+    return 1;
+}
 /* A number flag (Bool, Int, Enum or UInt) into *v, 0 when it has none of these */
 static int state_number(uint64_t mgr, int kind, uint32_t hash, int64_t *v) {
     const uint64_t e = state_entry(mgr, kind, hash), at = e + state_kind[kind].value;

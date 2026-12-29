@@ -1,5 +1,5 @@
-# Longshot Oberon 4.5.0: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on
-# the console as longshot_env.txt (replace the old one). Every line here is set the way it was tested for 4.5.0: the ones
+# Longshot Oberon 4.6.0: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on
+# the console as longshot_env.txt (replace the old one). Every line here is set the way it was tested for 4.6.0: the ones
 # you can change to taste are marked "yours", the rest are tested values (some of them differ from the code's own default,
 # so keep them in the file even if they look like defaults).
 
@@ -12,16 +12,16 @@
 HOS_HANDHELD=0
 
 # ---- frame rate ----
-# Game frame rate cap (30 fps locked / Unlocked 60 Hz) is controlled live from the in-game menu (longshot_options.ini,
-# default frame_rate_cap=-1 = 30 fps locked with even 2-vblank pacing when FG is off).
+# Game frame rate cap (Unlocked: the game's own 60 / 30 fps locked) is controlled live from the in-game menu (longshot_options.ini,
+# default frame_rate_cap=0 = Unlocked; -1: 30 fps locked, each frame shown for two refreshes when FG is off).
 # yours: the pause menu, the map and the L1/R1 quick menus at the game's own 60 (no world behind them, so they are cheap).
 # With frame generation this keeps the menus native 60. 0: the menus at 30 like the rest
 HOS_MENU_60=1
 # how long a closed L1/R1 quick menu still counts as open, in ms (30: back to the game's 30 + frame generation at once)
 HOS_MENU_QUICK_MS=30
 
-# ---- frame generation (controlled live via Frame generation Off / 2x in the in-game menu, default 2x) ----
-# the game at a locked 30, 60 shown: AMD FSR 3.1's frame interpolation on the 3D without its HUD, the HUD laid over
+# ---- frame generation (controlled live via Frame generation Off / 2x in the in-game menu, default Off) ----
+# when it is on: AMD FSR 3.1's frame interpolation on the 3D without its HUD, the HUD laid over
 # whole (speech bubbles and pickups slide with their own motion). Set RX_VK_FRAMEGEN=0 only to hard-disable FG.
 RX_VK_FSR_FG=1
 RX_VK_FG_HUD=1
@@ -30,7 +30,7 @@ RX_VK_FG_SNAP=1
 RX_VK_FG_LOWLAT=1
 # run FSR 3.1 frame interpolation on the PS5 async compute queue (saves ~4.5 ms/frame on the graphics queue)
 RX_VK_FG_ASYNC=1
-# (experimental, no 120 Hz TV was at hand) with the game's cap at Unlocked, made frames from its 60 up to 120: the in-game menu's
+# (experimental, not tested on a 120 Hz TV) with the game's cap at Unlocked, made frames from its 60 up to 120: the in-game menu's
 # "Frame generation to 120 Hz". To see its picture and its cost on a 60 Hz TV: 1 shows the made frames alone, 2 the game's own
 #RX_VK_FG120_TEST=1
 # fades (area transitions, skipped cutscenes) made as one model of the whole picture: no fragments, not stepping at 30.
@@ -66,6 +66,9 @@ RX_VK_FSR_LOD=1
 # water) are not jittered with the scene, and in 3 of FSR's 10 jitter positions FSR threw them out for a frame (a flicker
 # ~9 times a second). Edges a touch less smoothed; Sharpness in the menu covers the softness. Remove the line for the jitter
 RX_VK_FSR_JITTER=0
+# AMD FSR 4 (the Upscaler row in the menu) keeps the jitter: it finds detail finer than a pixel with it. yours: remove the # if a glow or the
+# shine on water flickers with FSR 4 (edges and fine detail are a little softer then)
+#RX_VK_FSR4_JITTER=0
 RX_VK_DLSS_LOD_OFFSET=-1.2
 # water bodies, smoke, fire and sparks kept crisp under FSR 3.1 (controlled live by Reactive mask in the menu, default On)
 #RX_VK_REACTIVE=1
@@ -102,12 +105,13 @@ HOS_OCB_PRELOAD=0
 RX_VK_ZONE_LOAD=1
 RX_VK_RESTORE_ROOM_MB=832
 RX_VK_RESTORE_N=4
-# a sudden turn: past 12 MB of new textures in a frame the rest come in small (128) and full size a moment later
-RX_VK_TEX_FIRST_SMALL_MB=12
-RX_VK_TEX_FIRST_SMALL_CAP=128
+# a sudden turn: past 24 MB of new textures in a frame the rest come in small (256) and full size a moment later. Twice what it was (12, 128, 30 and 8):
+# a texture's levels are now made in one go on the GPU, for a fraction of the time. Hitches on quick turns that weren't there before: put those back
+RX_VK_TEX_FIRST_SMALL_MB=24
+RX_VK_TEX_FIRST_SMALL_CAP=256
 RX_VK_TEX_FIRST_SMALL_CALM=6
-RX_VK_TEX_FIRST_SMALL_PATIENCE=30
-RX_VK_TEX_FIRST_SMALL_BACK_MB=8
+RX_VK_TEX_FIRST_SMALL_PATIENCE=20
+RX_VK_TEX_FIRST_SMALL_BACK_MB=16
 # full-res 1365x1365 overworld terrain arrays (max 1536 on PS5; set to 1024 to save ~237 MB)
 RX_VK_TEX_MAX_DIM=1536
 RX_VK_TEX_SKIP_MB=64
@@ -207,3 +211,17 @@ RX_VK_TURBO=1
 #HOS_PS5_KICK=0             # the driver's thread that starts the GPU's work keeps the priority it was made with (2: ten seconds each way in turns, for a test)
 #HOS_PS5_CLOCK_WRAP=0       # the renderer's and the driver's clock asks the system each time
 #HOS_SPIN_US=20             # the game's threads go to sleep sooner when they wait (with HOS_SPIN_OTHER_US=5: as before)
+
+# ---- new in 4.6.0: one line each to put a part back as it was, without a rebuild (for finding a fault) ----
+#RX_VK_FSR4=0               # no AMD FSR 4: not in the Upscaler row, nothing of it loaded
+#HOS_PS5_HDR=0              # HDR10 is never asked of the console, whatever the menu says
+#RX_VK_ASTC_BC7_ROOM_MB=0   # every solid texture in BC1 (half the memory of BC7, coarser colours), also with memory to spare
+#RX_VK_ASTC_BATCH=0         # a new texture's levels made one after another on the GPU, not side by side
+#RX_VK_EVICT_KEEP_LONG=0    # a texture out of sight goes after 5 seconds, also with memory to spare (unset: up to 30 then)
+#RX_VK_POOL_BY_ROOM=0       # the render targets kept for the next frame go by the renderer's own 3 GB line, not by the console's free memory
+#RX_VK_DESC_POOL_SPARES=0   # the pools a heavy place's draws need are made between the draws, not ahead by another thread
+#HOS_PS5_SEQ=0              # how far the GPU is counted by the driver itself, as before (flashes, judder and crashes can come back)
+#HOS_PS5_ROOM_WALK=0        # whoever asks for the free memory counts it, the render thread too
+#HOS_PS5_ROOM_COUNT=0       # the free memory as last counted, without what was taken since (with HOS_PS5_GUARD2=0: as in 4.5.0)
+#HOS_PAD_SPEAKER=0          # nothing from the controller's speaker, whatever the menu says (HOS_PAD_SPEAKER_SYNC=-60: the TV's copy of a sound held back for a slow TV, in ms)
+#HOS_PS5_HD_RUMBLE=0        # the controller's two motors, whatever the menu says (HOS_PS5_LIGHT=0, HOS_PS5_TRIGGERS=0: the same for the light bar and the triggers)

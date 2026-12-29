@@ -261,7 +261,30 @@ const char* tx_compact_menu_key(int v) {
     static const char* const names[] = {"Right Shift", "Right Ctrl"};
     return names[std::clamp(v, 0, 1)];
 }
-const char* tx_hdr(int v) { return v == 1 ? "Expanded" : v == 2 ? "Native (the game's)" : "Off"; }
+const char* tx_hdr(int v) {
+#ifdef __PROSPERO__   // (2026-12-28, HDR2: set, but the picture is SDR. It said so in its help alone, and the rows under it moved nothing)
+    if (v && !dev.hdr) return v == 1 ? "Expanded (not active)" : "Native (not active)";
+#endif
+    return v == 1 ? "Expanded" : v == 2 ? "Native (the game's)" : "Off";
+}
+#ifdef __PROSPERO__
+/// (2026-12-28, HDR1) Why the picture is not what the row says. Variants of its text: 0 on since the start, 1 off since the start, 2 the display, 3 the rest
+const char* hn_hdr(int v, int variant) {
+    if (variant < 0) {
+        const int why = hdr_sdr_why();
+        if (dev.hdr == (v != 0)) return nullptr;
+        variant = dev.hdr ? 1 : why == 3 ? 2 : why == 2 ? 3 : why ? 4 : 0;
+    }
+    switch (variant) {
+    case 0: return "HDR goes on at the next start of the game.";
+    case 1: return "HDR goes off at the next start of the game.";
+    case 2: return "The picture stays SDR: the TV takes no HDR10, or HDR is off in the console's Screen and Video settings.";
+    case 3: return "The picture stays SDR: the title folder has an old sce_sys/param.json. Copy the new build's there and start the game from the home screen.";
+    case 4: return "The picture stays SDR: the console refused HDR10. Copy the new build's param.json to /user/app/PPSA93339/sce_sys and /user/appmeta/PPSA93339 too.";
+    default: return nullptr;
+    }
+}
+#endif
 const char* tx_tonemap(int v) { return v == 1 ? "PsychoV35" : "Vanilla"; }
 const char* tx_nits(int v) {
     static char b[24];
@@ -342,7 +365,31 @@ unsigned upscalers_available() {
 }
 /// (FSR 3.1 has inputs of its own; DLSS, FSR 4 and XeSS run on the frame chain they share, temporal_mode; Off is neither)
 int upscaler() { return fsr3_wanted() ? (int)ur::FSR3 : temporal_off() ? (int)ur::OFF : temporal_mode(); }
-const char* tx_upscaler(int) {
+#ifdef __PROSPERO__
+/// (2026-12-28, F4L1) The console's row: FSR 3.1, FSR 4 or Off, by what is chosen, not by what draws this moment (upscaler()): FSR 3.1 stands in while
+/// FSR 4's pipelines are made. A value from elsewhere is FSR 3.1's; RX_VK_FSR4=1 is over the row for its run
+int ps5_upscaler(int v) {
+    static const bool env = getenv("RX_VK_FSR4") && atoi(getenv("RX_VK_FSR4")) > 0;
+    return env || ur::is_fsr4(v) ? (int)ur::FSR4 : v == ur::OFF ? (int)ur::OFF : (int)ur::FSR3;
+}
+int ps5_step_upscaler(int v, int dir) {   // (Off is not there with frame generation on: that needs what an FSR works out)
+    const int order[] = {ur::FSR3, ur::FSR4, ur::OFF};
+    const int n = opts.framegen != 0 ? 2 : 3;
+    int at = 0;
+    for (int i = 0; i < 3; i++)
+        if (order[i] == ps5_upscaler(v)) at = i;
+    for (int i = 0; i < n; i++) {
+        at = (at + (dir > 0 ? 1 : n - 1)) % n;
+        if (order[at] != ur::FSR4 || fsr4_why() == FSR_OK) break;
+    }
+    return order[at];
+}
+#endif
+const char* tx_upscaler([[maybe_unused]] int v) {
+#ifdef __PROSPERO__
+    const int now = ps5_upscaler(v);
+    return now == ur::FSR4 ? "AMD FSR 4" : now == ur::OFF ? "Off (no upscaling)" : "AMD FSR 3.1";
+#endif
     static const char* t[ur::kUpscalers] = {"Game's own", "NVIDIA DLSS", "NVIDIA DLAA", "AMD FSR 3.1", "AMD FSR 4",
                                             "AMD FSR 4 Native AA", "Off (no upscaling)", "Intel XeSS", "Intel XeSS Native AA"};
     // (by engine: DLAA and FSR 4's and XeSS's native AA are the Render resolution row's Native, upscaler_rows.h engine)
@@ -353,8 +400,18 @@ const char* tx_upscaler(int) {
 const char* hn_upscaler(int v, int variant) {
 #ifdef __PROSPERO__   // (2026-12-24, UP1: the game's own upscaler is a network of cooperative-matrix multiplies, which this GPU has no units for; in software
                       // they take most of a frame. What stands in for it is the plain stretch that Off is)
+    // (F4L1: and FSR 4, AMD's network, made over for this GPU. Variants of its text: 1 while its pipelines are made, 2 where it does not run)
+    const int u = ps5_upscaler(v);
+    if (variant < 0) variant = u != ur::FSR4 ? 0 : fsr4_why() != FSR_OK ? 2 : upscaler() == ur::FSR4 ? 0 : 1;
+    if (u == ur::FSR4)
+        switch (variant) {
+        case 0: return "AMD's machine-learned upscaler (FSR 4.1 Lite): finer detail and steadier edges than FSR 3.1, for a little more GPU time.";
+        case 1: return "AMD's machine-learned upscaler (FSR 4.1 Lite). FSR 3.1 draws until it is ready: a few seconds the first time.";
+        case 2: return "FSR 4 does not run on this console's driver, or is off for this run (RX_VK_FSR4=0): FSR 3.1 draws.";
+        default: return nullptr;
+        }
     if (variant > 0) return nullptr;
-    return (variant < 0 ? upscaler() : v) != ur::OFF
+    return u != ur::OFF
                ? "AMD's, from a smaller 3D, its edges smoothed. The game's own upscaler is an AI one that this GPU has no hardware for."
                : "The 3D stretched to the output as it is: the lightest and the roughest picture, no edge smoothing. Only with Frame generation Off.";
 #endif
@@ -458,13 +515,15 @@ const char* hn_dlss_model(int v, int variant) {
 /// The Game language row (opts.game_lang): language.txt's language, written once the row is left (game_lang_tick); the game
 /// reads it at its start
 const char* tx_game_lang(int v) {
-    ui::want_script(i18n::game_lang_code(v));   // (CJK1: 日本語 and the others drawn in their own letters, whatever the menu's)
+    // (CJK1: 日本語 and the others drawn in their own letters, whatever the menu's. CJK2: the one shown and the two beside it alone, so that a name's font is
+    // there when the row gets to it: the row's width asks for every name, and all four fonts are 23 MB)
+    if (std::abs(v - (int)opts.game_lang) <= 1) ui::want_script(i18n::game_lang_code(v));
     return i18n::game_lang_name(v);
 }
 /// The Menu language row (opts.menu_lang): Auto, then each language by its own name (vk_menu_i18n.h)
 const char* tx_menu_lang(int v) {
     if (v <= 0) return "Auto (game's language)";
-    ui::want_script(i18n::lang_code_at(v - 1));   // (CJK1: as tx_game_lang)
+    if (std::abs(v - (int)opts.menu_lang) <= 1) ui::want_script(i18n::lang_code_at(v - 1));   // (CJK1, CJK2: as tx_game_lang)
     return i18n::lang_name(v - 1);
 }
 const char* hn_menu_lang(int v, int variant) {
@@ -935,7 +994,7 @@ const char* tx_damage_taken(int v) {
 const char* tx_fov(int v) { return v == 100 ? "100% (original)" : tx_percent(v); }
 // (longshot) Walk mode: how the Walk key (the Controls page) makes the hero walk with the movement keys (host/nn_hid.c walk_held)
 const char* tx_walk_mode(int v) { return v == 1 ? "Toggle" : "Hold"; }
-MENU_HINTS(hn_walk_mode, 0, "The hero walks while the Walk key is held.", "One press of the Walk key walks, the next runs again.")
+MENU_HINTS(hn_walk_mode, 0, "Link walks while the Walk key is held.", "One press of the Walk key walks, the next runs again.")
 /// Shadow resolution: the sun's cascades at the game's own sizes (host/game_shadow.c). Auto, the default, takes the size
 /// for the card's memory (menu_shadow_res)
 const char* tx_shadow_res(int v) {
@@ -1095,6 +1154,8 @@ const char* tx_stick_dead_zone(int v) {
     return (unsigned)v < 6 ? t[v] : t[0];
 }
 // Audio output: layout read at startup (host/nn_audio.c au_menu_output); Mono averages stereo live.
+[[maybe_unused]] const char* tx_light_bar(int v) { return v ? "Hearts" : "Off"; }   // (HAP1)
+[[maybe_unused]] const char* tx_pad_speaker(int v) { return v == 1 ? "On" : v == 2 ? "On, and the TV" : "Off"; }
 const char* tx_audio_output(int v) {
     static const char* t[] = {"Auto", "Stereo", "5.1", "Mono"};
     return (unsigned)v < 4 ? t[v] : t[0];
@@ -1553,7 +1614,7 @@ Row rows[] = {
     {TAB_GRAPHICS, "Render resolution", &opts.resolution, 0, ur::kValues - 1, 1, tx_resolution,
      "The share of the output the 3D is drawn at; the Upscaler fills in the rest.", hn_resolution},
     {TAB_GRAPHICS, "Render scale", &opts.res_scale, 35, 100, 5, tx_res_scale,
-     "3D render scale before FSR 3.1 upscaling (1.00 = native, 0.95, 0.90, 0.85...). Changes live in real time.",
+     "3D render scale before the upscaler (1.00 = native, 0.95, 0.90, 0.85...). Changes live in real time.",
      nullptr, false, true},
     {TAB_GRAPHICS, "Sharpness", &opts.sharpness, 0, 100, 10, tx_percent,
      "Sharpens the picture as it goes to the window, with any filter. Too much shows halos around edges.", hn_sharpness},
@@ -1580,7 +1641,7 @@ Row rows[] = {
     {TAB_GRAPHICS, "Frame pacing", &opts.pace, 0, 1, 1, tx_onoff, "When each frame is shown.", hn_pace},
     {TAB_GRAPHICS, "Game frame rate cap", &opts.fps_cap, 0, 6, 1, tx_fps_cap,
      "Limits frames rendered by the game. Generated frames are additional. Changes at once. "
-     "Past 60 is experimental: the game keeps real time, but some cutscenes and bosses can misbehave (the spider boss, the intro's "
+     "Past 60 is experimental: the game keeps real time, but some cutscenes and bosses can misbehave (Gohma, the intro's "
      "narration). 60 is the safe choice. Uncapped: as fast as the PC can, still at real time; with V-Sync on, the display's "
      "refresh rate is the limit.",
      nullptr, false, true},
@@ -1607,14 +1668,12 @@ Row rows[] = {
      "With the Aspect ratio at the monitor's shape: the pause, item and map menus, and what shows beside them. Loading "
      "screens and pre-rendered movies, which draw no world either, get the same sides. Changes at once.", hn_wide_menus, false, true},
 #ifdef __PROSPERO__
-    // (2026-12-13, HDRNOTE) the rows stay, marked: PS5 Vulkan's VideoOut swapchain (the prebuilt PS5_Mesa RADV) lists only 8-bit
-    // SDR formats, so HDR on falls back to SDR (vk_main.cpp: "the display lists no HDR10 surface"). They work once it lists HDR10
-    {TAB_GRAPHICS, "HDR (not supported under PS5 Vulkan)", nullptr, 0, 0, 0, nullptr, nullptr, nullptr, false, true, -1, true},
+    // (2026-12-28, HDR1: host/ps5/hdr_ps5.c. HDRNOTE's marked rows until then, 2026-12-13: the driver lists 8-bit formats alone)
+    {TAB_GRAPHICS, "HDR", nullptr, 0, 0, 0, nullptr, nullptr, nullptr, false, true, -1, true},
     {TAB_GRAPHICS, "HDR", &opts.hdr, 0, 2, 1, tx_hdr,
-     "Not supported under PS5 Vulkan yet: its display output offers SDR only, so the picture stays SDR whatever is chosen here. "
-     "On PC: HDR10 out on an HDR display. Expanded: the game's SDR picture, its white at the paper white and its highlights up "
-     "to the peak. Native: the game's own HDR, told the display's peak and paper white.",
-     nullptr, false, true},
+     "HDR10, on a TV that takes it and with HDR on in the console's settings. Expanded: the game's SDR picture, its white at the paper white "
+     "and its highlights up to the peak. Native: the game's own HDR, told the display's peak and paper white. On and Off apply after a restart.",
+     hn_hdr, true, true},
 #else
     {TAB_GRAPHICS, "HDR", nullptr, 0, 0, 0, nullptr, nullptr, nullptr, false, true, -1, true},
     {TAB_GRAPHICS, "HDR", &opts.hdr, 0, 2, 1, tx_hdr,
@@ -1665,8 +1724,15 @@ Row rows[] = {
      "Where the game plays sound. Changes apply without restarting the game.", hn_output_device, false, true},
     {TAB_AUDIO, "Speaker layout", &opts.audio_output, 0, 3, 1, tx_audio_output,
      "The speakers the game mixes for. Mono/Stereo changes live on stereo output; channel layout changes need a restart.", hn_audio_output, true, true},
+#ifdef __PROSPERO__   // (SPK1)
+    {TAB_AUDIO, "Controller speaker", &opts.pad_speaker, 0, 2, 1, tx_pad_speaker,
+     "Navi, the menus, rupees, hearts, bottles, the fishing rod and more from the controller's own speaker. On: most of them there alone. On, and the TV: "
+     "all of them from both. Changes at once.", nullptr, false, true},
+    {TAB_AUDIO, "Controller speaker volume", &opts.pad_speaker_volume, 0, 200, 10, tx_percent,
+     "How loud the controller's speaker plays, over the console's own setting for it.", nullptr, false, true},
+#endif
     {TAB_AUDIO, "Microphone", &opts.mic, 0, 2 + kMaxMics, 1, tx_mic,
-     "What the flute hears when the game's microphone option is on (playing an instrument, or humming).", hn_mic, false,
+     "What the ocarina hears when the game's microphone option is on (playing an instrument, or humming).", hn_mic, false,
      true},
 
     // Gameplay
@@ -1707,7 +1773,7 @@ Row rows[] = {
     {TAB_GAMEPLAY, "Text speed", &opts.text_speed, 0, 3, 1, tx_text_speed,
      "How fast the letters of dialogue and other messages appear.", hn_text_speed, false, true},
     {TAB_GAMEPLAY, "Text size", &opts.text_size, 0, 4, 1, tx_text_size,
-     "How large the text of dialogue, the guide and signs is drawn.", hn_text_size, false, true},
+     "How large the text of dialogue, Navi and signs is drawn.", hn_text_size, false, true},
     {TAB_GAMEPLAY, "Skip title screen", &opts.skip_title, 0, 1, 1, tx_onoff,
      "Starts a launch with the most recent saved game: presses through the title screen and its file list. Does nothing "
      "until the game has a save. Applies after a restart.", nullptr, true, true},
@@ -1719,7 +1785,7 @@ Row rows[] = {
      "Shows \"Playing Longshot\" and the time played in your Discord status, while Discord runs on this PC.", nullptr, false,
      true},
     {TAB_GAMEPLAY, "Skip opening", &opts.skip_opening, 0, 1, 1, tx_onoff,
-     "Skips the new-game opening (the story movie and the guide waking the hero) and leaves later cutscenes, the tree dungeon "
+     "Skips the new-game opening (the story movie and Navi waking Link) and leaves later cutscenes, the Deku Tree "
      "meeting, and the title screen alone.", nullptr, false, true},
 
     // Controls (17 rows; Motion opens the 6 TAB_MOTION rows, Controls its page with the 2 TAB_PAGE rows)
@@ -1753,6 +1819,16 @@ Row rows[] = {
      "The game's own dead zone still follows.", nullptr, false, true},
     {TAB_CONTROLS, "Rumble strength", &opts.rumble, 0, 150, 25, tx_rumble,
      "How strongly the controller rumbles, in percent of the game's rumble. Off turns it off.", nullptr, false, true},
+#ifdef __PROSPERO__   // (HAP1)
+    {TAB_CONTROLS, "HD rumble", &opts.pad_hd_rumble, 0, 1, 1, tx_onoff,
+     "The game's fine vibration on the DualSense's voice coils: each side on its own, every strength and pitch as the game sends it. Off: the two "
+     "motors, as before. Rumble strength counts for both.", nullptr, false, true},
+    {TAB_CONTROLS, "Light bar", &opts.pad_light, 0, 1, 1, tx_light_bar,
+     "What the controller's light shows. Hearts: green with all of them, over yellow to red, and a slow beat on the last one. Off: the console's own colour.",
+     nullptr, false, true},
+    {TAB_CONTROLS, "Trigger feel", &opts.pad_triggers, 0, 1, 1, tx_onoff,
+     "R2 pulls like a string while the bow or the slingshot is drawn, has a click point while the hookshot is held, and resists while fishing.", nullptr, false, true},
+#endif
     {TAB_MOTION, "Motion controls", &opts.gyro, 0, 1, 1, tx_gyro,
      "Aims and looks with the controller's gyroscope where the game uses motion, as on the Switch. Works with Switch Pro "
      "controllers and pads in Switch mode, DualSense and DualShock 4. Shown beside it: whether the connected pad has one.", hn_gyro,
@@ -1779,10 +1855,10 @@ Row rows[] = {
      "The button icons the game shows, in its texts and menus: those of this controller, for the buttons your controls "
      "put each action on.", hn_prompts, true, true},
     {TAB_CONTROLS, "Walk mode", &opts.walk_mode, 0, 1, 1, tx_walk_mode,
-     "How the Walk key makes the hero walk with the movement keys: while it is held, or from one press to the next. It is Caps "
+     "How the Walk key makes Link walk with the movement keys: while it is held, or from one press to the next. It is Caps "
      "Lock unless the Controls page changes it.", hn_walk_mode, false, true},
     {TAB_CONTROLS, "Walk speed", &opts.walk_speed, 15, 90, 5, tx_percent,
-     "How far the movement keys tilt the stick while the hero walks, in percent of the whole way. Controllers, the mouse and "
+     "How far the movement keys tilt the stick while Link walks, in percent of the whole way. Controllers, the mouse and "
      "the camera keys are not changed.", nullptr, false, true},
     {TAB_CONTROLS, "Controls", nullptr, 0, 0, 0, nullptr,   // (longshot: opens its page)
      "The layout preset, the button prompts, and which gamepad button and which keys press each of the Switch's "
@@ -1798,22 +1874,22 @@ Row rows[] = {
     // Debug: the tools' switch, the tools themselves below it while they are on (cheat: menu_tick does what they do), then the
     // developer's rows
     {TAB_DEBUG, "Debug tools", &opts.debug_tools, 0, 1, 1, tx_onoff,
-     "Testing tools: no-clip flight, a free camera, teleport, the hero's age, the inventory, the clock, heart protection and "
-     "movement speed. Off puts flight, the free camera and heart protection away and the hero back to his own speed and damage.", nullptr, false, true},
+     "Testing tools: no-clip flight, a free camera, teleport, Link's age, the inventory, the clock, heart protection and "
+     "movement speed. Off puts flight, the free camera and heart protection away and Link back to his own speed and damage.", nullptr, false, true},
     {TAB_DEBUG, "Heart protection", nullptr, 0, 0, 0, nullptr,
-     "Protects the hero's hearts. Hits can still knock him back.", nullptr, false, true, 0},
+     "Protects Link's hearts. Hits can still knock him back.", nullptr, false, true, 0},
     {TAB_DEBUG, "Autosave:", &opts.transition_autosave, 0, 1, 1, tx_onoff,
      "Works with Debug tools off. Turning it off skips supported autosaves. You can still save manually.", nullptr, false, true},
     {TAB_DEBUG, "Damage taken", &opts.damage_taken, 0, 3, 1, tx_damage_taken,
-     "How much health the hero loses from a hit. Normal is unchanged. Half rounds up to the next quarter heart. "
+     "How much health Link loses from a hit. Normal is unchanged. Half rounds up to the next quarter heart. "
      "Changes apply at once; healing is unchanged. Heart protection takes priority. Debug tools Off makes it Normal "
      "until they are on again.", nullptr, false, true},
     {TAB_DEBUG, "No-clip flight", nullptr, 0, 0, 0, nullptr,
      "Enable double-tap Jump for takeoff and landing. Hold Jump to climb or L to descend.", nullptr, false, true, 1},
     {TAB_DEBUG, "Mark position", nullptr, 0, 0, 0, nullptr,
-     "Remember the hero's position for this loaded scene.", nullptr, false, true, 2},
+     "Remember Link's position for this loaded scene.", nullptr, false, true, 2},
     {TAB_DEBUG, "Return to mark", nullptr, 0, 0, 0, nullptr,
-     "Teleport the hero to the marked position in the current scene.", nullptr, false, true, 3},
+     "Teleport Link to the marked position in the current scene.", nullptr, false, true, 3},
     {TAB_DEBUG, "Set time", nullptr, 0, 0, 0, nullptr,
      "Choose an hour with Left or Right. Enter sets the world clock.", nullptr, false, true, 4},
     {TAB_DEBUG, "Inventory item", nullptr, 0, 0, 0, nullptr,
@@ -1823,13 +1899,13 @@ Row rows[] = {
     {TAB_DEBUG, "Free camera", nullptr, 0, 0, 0, nullptr,
      "Move and look with your usual controls. Page Up / Page Down or R / L changes height.", nullptr, false, true, 7},
     {TAB_DEBUG, "Teleport", nullptr, 0, 0, 0, nullptr,
-     "Opens the map list. The hero travels through the game's own map change, in his current age.", nullptr, false, true, 8},
+     "Opens the map list. Link travels through the game's own map change, in his current age.", nullptr, false, true, 8},
     {TAB_DEBUG, "Switch age", nullptr, 0, 0, 0, nullptr,
-     "Swaps the hero between child and adult and reloads this map in the other age (the Market when this map has no match).", nullptr, false, true, 9},
+     "Swaps Link between child and adult and reloads this map in the other age (the Market when this map has no match).", nullptr, false, true, 9},
     {TAB_DEBUG, "Inventory", nullptr, 0, 0, 0, nullptr,
      "Enter opens the inventory editor: unlock or relock equipment, items, upgrades and quest items, and change amounts.", nullptr, false, true, 10},
     {TAB_DEBUG, "Movement speed", nullptr, 0, 0, 0, nullptr,
-     "How fast the hero walks, runs and swims, as a multiple of his own speed. Choose with Left or Right.", nullptr, false, true, 11},
+     "How fast Link walks, runs and swims, as a multiple of his own speed. Choose with Left or Right.", nullptr, false, true, 11},
     {TAB_DEBUG, "Developer", nullptr, 0, 0, 0, nullptr, nullptr, nullptr, false, true, -1, true},
     // (longshot, first under the heading: debug_rows lists only those) the zip for the "Submit your pipelines" issue: share_pipeline_list, pipeline_share.h
     {TAB_DEBUG, "Save my pipeline list", nullptr, 0, 0, 0, nullptr,
@@ -1899,42 +1975,42 @@ std::atomic<int> hero_speed{0};   // (the game side's report, GAME_CHEAT_AGE_ID:
 int clock_hour = 12;
 int pouch_item = 0;
 int pouch_delta = 1;
-constexpr const char* pouch_items[] = {"Seeds", "Nuts", "Sticks", "Bombs", "Arrows"};
+constexpr const char* pouch_items[] = {"Deku Seeds", "Deku Nuts", "Deku Sticks", "Bombs", "Arrows"};
 constexpr int kPouchItems = sizeof pouch_items / sizeof pouch_items[0];
 // (teleport list: generated by work/game-teleport-tools/write_destinations.py)
 // (the order of game_destinations in host/hos_main.c; Enter sends 1000 + the index)
 constexpr const char* teleport_names[] = {
-    "First Forest",
-    "Open Field",
-    "Village",
+    "Kokiri Forest",
+    "Hyrule Field",
+    "Kakariko Village",
     "Market",
-    "Castle",
-    "Forest Maze",
-    "Forest Meadow",
-    "Lake",
+    "Hyrule Castle",
+    "Lost Woods",
+    "Sacred Forest Meadow",
+    "Lake Hylia",
     "Graveyard",
-    "Mountain Trail",
-    "Mountain Crater",
-    "Mountain Town",
-    "River",
-    "Water Town",
-    "Spring",
-    "Canyon",
-    "Desert Fortress",
-    "Desert",
-    "Desert Ruins",
-    "Tree Dungeon",
-    "Cavern Dungeon",
-    "Fish Dungeon",
-    "Forest Dungeon",
-    "Fire Dungeon",
-    "Water Dungeon",
-    "Shadow Dungeon",
-    "Desert Dungeon",
-    "Well",
-    "Ice Cave",
-    "Training Ground",
-    "Last Castle"};
+    "Death Mountain Trail",
+    "Death Mountain Crater",
+    "Goron City",
+    "Zora's River",
+    "Zora's Domain",
+    "Zora's Fountain",
+    "Gerudo Valley",
+    "Gerudo Fortress",
+    "Haunted Wasteland",
+    "Desert Colossus",
+    "Inside the Deku Tree",
+    "Dodongo's Cavern",
+    "Jabu-Jabu's Belly",
+    "Forest Temple",
+    "Fire Temple",
+    "Water Temple",
+    "Shadow Temple",
+    "Spirit Temple",
+    "Bottom of the Well",
+    "Ice Cavern",
+    "Gerudo Training Ground",
+    "Ganon's Castle"};
 constexpr const char* teleport_notes[] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "adult only", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 struct TeleportSection { const char* name; int first; };
 constexpr TeleportSection teleport_sections[] = {{"Overworld", 0}, {"Dungeons", 19}};
@@ -2113,6 +2189,7 @@ const char* restart_names[mr::kMax];
 /// (Custom output size), on the same choice, is a change too. Mono and Stereo share a channel layout and change live.
 int row_restart_value(const Row& r) {
     if (r.value == &opts.audio_output && *r.value == 3) return 1;
+    if (r.value == &opts.hdr) return *r.value != 0;   // (HDR1: Expanded and Native change as the game runs)
     if (r.value != &opts.output_res) return *r.value;
     const Out o = output_at(*r.value);
     return (int)(o.w << 16 | o.h);
@@ -2197,9 +2274,11 @@ bool ps5_row_allowed(int i) {
         v == &opts.gpu_device || v == &opts.threaded_rendering)
         return false;
     if (v == &opts.crt_lines && opts.crt_filter == 0) return false;
+    if (v == &opts.reactive && ps5_upscaler(opts.dlss) != ur::FSR3) return false;   // (F4L1: FSR 3.1 alone reads it)
+    if (v == &opts.hdr_tonemap) return false;   // (HDR1: PsychoV35 is another program for the scene, one no console has prepared, and a 64-bit scene buffer)
     if (fg_row(v) && opts.framegen != 2) return false;   // (LSG1: who makes the 2x frame; FG120: to 120)
-    if (v == &opts.dlss && opts.framegen != 0) return false;   // (UP1: frame generation needs what FSR works out)
     if (v == &opts.mute_background || v == &output_pick) return false;
+    if (v == &opts.pad_speaker_volume && !opts.pad_speaker) return false;   // (SPK1)
     if (v == &opts.realtime || v == &opts.discord || v == &opts.menu_size) return false;
     if (v == &opts.pad_background || v == &opts.mouse_native || v == &opts.mouse_sens ||
         v == &opts.mouse_invert || v == &opts.mouse_invert_x || v == &opts.walk_mode ||
@@ -2227,7 +2306,11 @@ bool row_shown(int i) {
            (!is_laptop_row(rows[i]) || laptop_row()) &&
            (v != &opts.dlss || ur::upscaler_shown(upscalers_available())) &&
            (v != &opts.dlss_model || ur::model_shown(dlss_why() == DLSS_OK)) &&
+#ifdef __PROSPERO__
+           ((v != &opts.hdr_white && v != &opts.hdr_peak && v != &opts.hdr_contrast) || (opts.hdr != 0 && dev.hdr)) &&   // (HDR2)
+#else
            ((v != &opts.hdr_white && v != &opts.hdr_peak && v != &opts.hdr_contrast) || opts.hdr != 0) &&
+#endif
            (v != &opts.hdr_tonemap || opts.hdr == 2);
 }
 int tab_row_count(int t) {
@@ -2261,9 +2344,9 @@ constexpr int64_t kMarqueeStep = 150000000LL, kMarqueeRest = 1200000000LL;   // 
 int hover_tab = -1;
 int drag_row = -1;
 bool mouse_read = false;   // (the menu has read the mouse since it opened)
-bool is_slider(const Row& r) { return r.value == &opts.res_scale || r.value == &opts.sharpness || r.value == &opts.mouse_sens || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume || r.value == &opts.camera_speed || r.value == &opts.fov; }
+bool is_slider(const Row& r) { return r.value == &opts.res_scale || r.value == &opts.sharpness || r.value == &opts.mouse_sens || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume || r.value == &opts.pad_speaker_volume || r.value == &opts.camera_speed || r.value == &opts.fov; }
 /// (a scale: the arrows and a click stop at its ends; Rumble strength would go from Off to its strongest)
-bool stops_at_ends(const Row& r) { return r.value == &opts.res_scale || r.value == &opts.ultrawide || r.value == &opts.mouse_sens || r.value == &opts.rumble || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume || r.value == &opts.camera_speed || r.value == &opts.fov; }
+bool stops_at_ends(const Row& r) { return r.value == &opts.res_scale || r.value == &opts.ultrawide || r.value == &opts.mouse_sens || r.value == &opts.rumble || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume || r.value == &opts.pad_speaker_volume || r.value == &opts.camera_speed || r.value == &opts.fov; }
 /// (the ini's Rumble strength on the menu's steps: 0 to 150, the nearest 25)
 int rumble_step(int v) { return (std::min(std::max(v, 0), 150) + 12) / 25 * 25; }
 // (longshot) A run's environment over a saved row (RX_VK_PACE=1, HOS_OUTPUT_RES=...): for that run only. save() writes the
@@ -2333,7 +2416,7 @@ const char* const bind_names[HOS_KEY_N] = {"a", "b", "x", "y", "ls", "rs", "l", 
                                            "note_l", "note_r", "note_a", "note_y", "note_x", "walk"};
 bool can_bind() { return host && host->binding && host->bind && host->pad_raw; }
 const char* tx_pad_layout(int v) {
-    static const char* t[] = {"Original (Def)", "Xbox / PC", "Swap Face", "Custom"};
+    static const char* t[] = {"Nintendo (Def)", "Xbox / PC", "Swap Face", "Custom"};
     return t[std::min(std::max(v, 0), 3)];
 }
 void apply_pad_layout(int layout) {
@@ -3045,8 +3128,8 @@ void set_row(Row& r, int v, int dir, bool keep = true) {
     if (row_fixed(r.value)) return;
     // (the scaling rows: only what can run here; the Render resolution row through the Upscaler's own steps)
     // (the Upscaler by engine; the Render resolution's Native is the engine's full-size form: upscaler_rows.h)
-#ifdef __PROSPERO__   // (2026-12-24, UP1: FSR 3.1 or Off, nothing else)
-    if (r.value == &opts.dlss) v = *r.value == ur::OFF ? ur::FSR3 : ur::OFF;
+#ifdef __PROSPERO__   // (2026-12-24, UP1: FSR 3.1 or Off; F4L1: or FSR 4)
+    if (r.value == &opts.dlss) v = ps5_step_upscaler(*r.value, dir);
 #else
     if (r.value == &opts.dlss) v = ur::step_engine(upscaler(), dir, upscalers_available());
 #endif
@@ -3060,7 +3143,7 @@ void set_row(Row& r, int v, int dir, bool keep = true) {
     if (r.value == &opts.framegen) {
         env_release(&opts.framegen);
         v = *r.value >= 2 ? 0 : 2;
-        if (v == 2 && env_on("RX_VK_FSR_FG") && !getenv("RX_VK_DLSS") && opts.dlss != ur::FSR3)
+        if (v == 2 && env_on("RX_VK_FSR_FG") && !getenv("RX_VK_DLSS") && opts.dlss != ur::FSR3 && opts.dlss != ur::FSR4)
             opts.dlss = ur::FSR3, samplers_changed(), temporal_reset_failure();
     }
     if (r.value == &opts.fps_cap) {
@@ -3241,9 +3324,9 @@ const Control controls[] = {{HOS_SW_A, "A"}, {HOS_SW_B, "B"}, {HOS_SW_X, "X"}, {
                             {HOS_KEY_MOVE_DOWN, "Move back"}, {HOS_KEY_MOVE_LEFT, "Move left"},
                             {HOS_KEY_MOVE_RIGHT, "Move right"}, {HOS_KEY_CAM_UP, "Camera up"},
                             {HOS_KEY_CAM_DOWN, "Camera down"}, {HOS_KEY_CAM_LEFT, "Camera left"},
-                            {HOS_KEY_CAM_RIGHT, "Camera right"}, {HOS_KEY_WALK, "Walk"}, {HOS_KEY_OC_NOTE_L, "Flute note (L)"},
-                            {HOS_KEY_OC_NOTE_R, "Flute note (R)"}, {HOS_KEY_OC_NOTE_A, "Flute note (A)"},
-                            {HOS_KEY_OC_NOTE_Y, "Flute note (Y)"}, {HOS_KEY_OC_NOTE_X, "Flute note (X)"}};
+                            {HOS_KEY_CAM_RIGHT, "Camera right"}, {HOS_KEY_WALK, "Walk"}, {HOS_KEY_OC_NOTE_L, "Ocarina note (L)"},
+                            {HOS_KEY_OC_NOTE_R, "Ocarina note (R)"}, {HOS_KEY_OC_NOTE_A, "Ocarina note (A)"},
+                            {HOS_KEY_OC_NOTE_Y, "Ocarina note (Y)"}, {HOS_KEY_OC_NOTE_X, "Ocarina note (X)"}};
 constexpr int kControls = sizeof controls / sizeof controls[0];   // (then "Reset to defaults")
 // (the stick's and camera's directions and Walk: keys only; the flute's note rows take a gamepad input too, host/nn_hid.c)
 bool keys_only(int i) {
@@ -4215,8 +4298,8 @@ void draw_controls(ui::Ctx& c) {
                              "selected input and Delete clears it. A button's only gamepad input stays with it: it does not move into "
                              "another's empty Input 2. The game's button icons follow after a restart.";
     const char* hint = page_row ? (page_row->hint ? page_row->hint(*page_row->value, -1) : nullptr)
-                                : "Gamepad: the D-pad moves, A binds, B goes back. Flute note keys are only notes while "
-                                  "the flute waits for one; away from it they do their other jobs.";
+                                : "Gamepad: the D-pad moves, A binds, B goes back. Ocarina note keys are only notes while "
+                                  "the ocarina waits for one; away from it they do their other jobs.";
     float bottom = std::min(c.h - c.safe, bar_top) - 10 * s;   // (the rows end above the prompts)
     if (narrow) {
         bottom = std::min(bar_top, c.h - c.safe) - 200 * s;
@@ -4468,7 +4551,7 @@ void draw_teleport(ui::Ctx& c) {
     const char* const note = teleport_notes[teleport_choice];
     if (!narrow)
         help_box(c, hx0, hx1, std::max(hh + 26 * s, c.h * .30f), teleport_names[teleport_choice],
-                 "Select a destination, then Travel (or Enter) to go to its map entrance. The hero keeps his current age.", note, nullptr, 0,
+                 "Select a destination, then Travel (or Enter) to go to its map entrance. Link keeps his current age.", note, nullptr, 0,
                  false, hh + 18 * s, bar - 12 * s);
     // (as many columns as fit the longest name and its tag, at most 4; each section under its heading, the cards scrolled to
     // keep the selected one in view)
@@ -5474,7 +5557,7 @@ void menu_init() {
     opts.descriptor_reuse = 1;
     opts.sampler_cache = 1;
     if (opts.preset == kAutoPreset) opts.preset = 0;
-    if (env_on("RX_VK_FSR_FG") && opts.framegen > 0 && !getenv("RX_VK_DLSS")) opts.dlss = ur::FSR3;
+    if (env_on("RX_VK_FSR_FG") && opts.framegen > 0 && !getenv("RX_VK_DLSS") && opts.dlss != ur::FSR4) opts.dlss = ur::FSR3;   // (F4L1: or FSR 4)
     opts.res_scale = ((std::clamp(opts.res_scale, 35, 100) + 2) / 5) * 5;
     if (const char* e = getenv("HOS_RES_SCALE"); e && *e) {
         const int pct = ((std::clamp((int)(atof(e) * 100.0 + 0.5), 35, 100) + 2) / 5) * 5;
@@ -5500,6 +5583,10 @@ void menu_init() {
     // (2026-12-07) RX_VK_REACTIVE=0/1 overrides for this run; unset lets longshot_options.ini (reactive_mask=, default 1)
     // and the live in-game Reactive mask toggle control it.
     if (const char* e = getenv("RX_VK_REACTIVE"); e && *e) env_override(&opts.reactive, atoi(e) != 0 ? 1 : 0);
+    // (HDR1: the HDR rows for a run, as Longshot Trinity has them: 0 off, 1 Expanded, 2 Native; the paper white and the display's peak in nits)
+    if (const char* e = getenv("RX_VK_HDR"); e && *e) env_override(&opts.hdr, std::clamp(atoi(e), 0, 2));
+    if (const char* e = getenv("RX_VK_HDR_WHITE"); e && *e) env_override(&opts.hdr_white, std::clamp(atoi(e), 80, 400));
+    if (const char* e = getenv("RX_VK_HDR_PEAK"); e && *e) env_override(&opts.hdr_peak, std::clamp(atoi(e), 400, 4000));
     if (const char* e = getenv("RX_VK_NO_INTEL_SERIAL")) env_override(&opts.intel_compiles, env_value_off(e) ? 2 : 1);
     if (const char* e = getenv("RX_VK_COMPUTE_QUICK_FIRST")) env_override(&opts.intel_quick, !env_value_off(e));
     if (const char* e = getenv("HOS_OUTPUT_RES")) {
@@ -5664,7 +5751,11 @@ void menu_set_gpu_count(int count) {
 }
 
 bool menu_is_open() { return open_now.load(std::memory_order_relaxed); }
+#ifdef __PROSPERO__   // (HDR1: ps5_row_allowed)
+bool scene_tonemap_on() { return false; }
+#else
 bool scene_tonemap_on() { return dev.hdr && opts.hdr == 2 && opts.hdr_tonemap == 1; }
+#endif
 // (the tools off on the Debug tab: flight, the free camera and heart protection put away; -1, heart protection never set, is the
 // host's own HOS_GAME_PROTECT_HEARTS)
 int menu_heart_protection() {

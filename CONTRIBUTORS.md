@@ -3,6 +3,29 @@
 People who reported, suggested or contributed changes to Longshot Oberon, by release. The upstream projects this port
 builds on are credited in the README.
 
+## 4.6.0
+
+| Contributor | Contribution |
+| --- | --- |
+| [@jacks2k](https://github.com/jacks2k) | Reported flat/missing walls in 4.5.0 and pinned down `RX_VK_SPV_LEAN=0` as the trigger (#68), leading to the leaner-shader pointer-window fix |
+| [@ATLASHUB05](https://github.com/ATLASHUB05) | Reported area-change closes with `CE-108255-1`, captured the kernel log, and diagnosed `mem_guard` checking `room < 64 MiB` before dropping the 128 MiB parachute (#73) |
+| [@RocketMandrake](https://github.com/RocketMandrake) | Requested DualSense controller speaker audio support (#55) |
+| [@chulinx](https://github.com/chulinx) | Ported upstream Longshot's controller speaker routing to the PS5 DualSense speaker port ([`feat/ps5-dualsense-speaker`](https://github.com/chulinx/longshot-oberon/tree/feat/ps5-dualsense-speaker), `248b3f6`), integrated into the Audio menu (#55) |
+| [@cualquiercosa327](https://github.com/cualquiercosa327) | Suggested HD rumble (`RenHDrum`) and DualSense light bar / adaptive trigger feedback (`Pulse of Time`), and pointed out routing voice-coil haptics through `libSceAudioOut` (#21) |
+| [@Master-Leee](https://github.com/Master-Leee) | Seconded controller speaker support and suggested porting `Pulse of Time` DualSense feedback (#55) |
+| [@dpatzos](https://github.com/dpatzos) | Fork and audit (#75, [`dpatzos/longshot-oberon`](https://github.com/dpatzos/longshot-oberon)): larger copy-bind memo in `gpu/vk/vk_memory.cpp` |
+
+Original upstream projects credited for 4.6.0 features:
+
+| Project | Credit |
+| --- | --- |
+| AMD FidelityFX SDK 2.4.0 (MIT) & [dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv) (HansKristian-Work, MIT) | AMD FSR 4.1.2 Lite shaders and weights, and DXIL-to-SPIR-V translation (`third_party/fsr4_lite/NOTICE.md`) |
+| [bbport](https://github.com/deadinside28/bloodborne_pc) (deadinside28), [FSR-4.1.1-linux](https://github.com/johnpanos/FSR-4.1.1-linux) (johnpanos), [beamng-fsr4-linux](https://github.com/Mob1K7105/beamng-fsr4-linux) (Mob1K7105) | FSR 4 Lite shader capture, translation workflow, and Vulkan runner reference (`gpu/vk/vk_fsr4_lite.cpp`) |
+| [ps5-vicefx](https://github.com/windystrife/ps5-vicefx) (windystrife) | Demonstrated FSR 4 Lite running on base PS5 hardware |
+| [KrisEnigma](https://github.com/KrisEnigma) (`PS5_Mesa`, `hdr10`) & punktfunk (`client-ps5`) | PS5 VideoOut HDR10 pixel format code, `param.json` HDR title attribute, and display HDR capability query |
+| [RenHDrum](https://github.com/trzz1214/RenHDrum) (Three-Dola, MIT) & [KytyPS5](https://github.com/KytyPS5/KytyPS5) (PR #843) | HD rumble strength curve, smoothing, and ceiling for DualSense voice coils, and PS5 vibration audio port type 10 |
+| [Pulse of Time](https://github.com/Balemuni/pulse-of-time) (Balemuni, GPL-3.0) | Hero action offsets used for DualSense adaptive trigger feedback |
+
 ## 4.0.0
 
 Lossless Scaling frame generation builds on the work of these projects (see [LOSSLESS.MD](LOSSLESS.MD)):

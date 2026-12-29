@@ -26,6 +26,7 @@ struct Frame {
     float gpu = 0;                             // (the GPU's, as its timestamps came in: a frame or two late)
     float main_record = 0, main_gpu = 0;       // (the game's main thread: its waits for the replay, and for the GPU)
     float upload = 0, upload_mb = 0, turn = 0; // (textures' uploads; degrees the camera turned)
+    float make = 0, drain = 0, off = 0;        // (FL2: the textures made, their uploads in it; the replay's thread: waiting for the recorder, and off its core in all)
     int32_t draws = 0, dispatches = 0, uploads = 0, made = 0, pipelines = 0;
     int32_t way = 0;                           // (the read ahead's: HT1)
 };
@@ -71,9 +72,10 @@ public:
             const Frame& f = longest_;
             char line[700];
             snprintf(line, sizeof line, "vk: stops: %d of %d frames took %.0f ms or more, %.0f ms together; the longest, present %lld, %.0f ms: the render thread worked %.0f of it (%.0f "
-                     "recording, %.0f waiting for room), the GPU %.0f, the game's main thread waited %.0f for the recording and %.0f for the GPU; %d draws, %d dispatches, %d uploads "
-                     "(%.1f MB, %.0f ms), %d textures made, %d pipelines (ST1)", stops_, frames_, kStall, stopped_, (long long)f.present, f.wall, f.replay, f.record, f.room, f.gpu,
-                     f.main_record, f.main_gpu, f.draws, f.dispatches, f.uploads, f.upload_mb, f.upload, f.made, f.pipelines);
+                     "recording, %.0f waiting for room, %.0f for the recorder, %.0f off its core in all), the GPU %.0f, the game's main thread waited %.0f for the recording and %.0f for "
+                     "the GPU; %d draws, %d dispatches, %d uploads (%.1f MB, %.0f ms), %d textures made (%.0f ms), %d pipelines (ST1)", stops_, frames_, kStall, stopped_,
+                     (long long)f.present, f.wall, f.replay, f.record, f.room, f.drain, f.off, f.gpu, f.main_record, f.main_gpu, f.draws, f.dispatches, f.uploads, f.upload_mb,
+                     f.upload, f.made, f.make, f.pipelines);
             out.push_back(line);
         }
         if (slow()) {
@@ -88,10 +90,10 @@ public:
             out.push_back(line);
             for (int i = 0; i < nworst_; i++) {
                 const Frame& f = worst_[i];
-                snprintf(line, sizeof line, "vk: slow frame %d: present %lld, %.1f ms: the render thread %.1f (%.1f of it recording, %.1f waiting for room), the GPU %.1f, the game's main "
-                         "thread waited %.1f for the recording and %.1f for the GPU; %d draws, %d dispatches; %d uploads (%.2f MB, %.1f ms), %d textures made, %d pipelines; the camera "
-                         "turned %.1f degrees (FL1)", i + 1, (long long)f.present, f.wall, f.replay, f.record, f.room, f.gpu, f.main_record, f.main_gpu, f.draws, f.dispatches,
-                         f.uploads, f.upload_mb, f.upload, f.made, f.pipelines, f.turn);
+                snprintf(line, sizeof line, "vk: slow frame %d: present %lld, %.1f ms: the render thread %.1f (%.1f of it recording, %.1f waiting for room, %.1f for the recorder, %.1f off "
+                         "its core in all), the GPU %.1f, the game's main thread waited %.1f for the recording and %.1f for the GPU; %d draws, %d dispatches; %d uploads (%.2f MB, %.1f "
+                         "ms), %d textures made (%.1f ms), %d pipelines; the camera turned %.1f degrees (FL1)", i + 1, (long long)f.present, f.wall, f.replay, f.record, f.room,
+                         f.drain, f.off, f.gpu, f.main_record, f.main_gpu, f.draws, f.dispatches, f.uploads, f.upload_mb, f.upload, f.made, f.make, f.pipelines, f.turn);
                 out.push_back(line);
             }
         }
@@ -121,16 +123,16 @@ inline float degrees(const float a[3], const float b[3]) {
 }
 
 inline const char* csv_head() {
-    return "present,wall,replay,record,room,gpu,main_record,main_gpu,draws,dispatches,uploads,upload_ms,upload_mb,made,pipelines,turn,way\n";
+    return "present,wall,replay,record,room,gpu,main_record,main_gpu,draws,dispatches,uploads,upload_ms,upload_mb,made,pipelines,turn,way,make_ms,drain,off\n";
 }
 inline int csv_row(char* b, size_t n, const Frame& f) {
-    return snprintf(b, n, "%lld,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%.2f,%.2f,%d,%d,%.2f,%d\n", (long long)f.present, f.wall, f.replay, f.record, f.room, f.gpu,
-                    f.main_record, f.main_gpu, f.draws, f.dispatches, f.uploads, f.upload, f.upload_mb, f.made, f.pipelines, f.turn, f.way);
+    return snprintf(b, n, "%lld,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%.2f,%.2f,%d,%d,%.2f,%d,%.2f,%.2f,%.2f\n", (long long)f.present, f.wall, f.replay, f.record,
+                    f.room, f.gpu, f.main_record, f.main_gpu, f.draws, f.dispatches, f.uploads, f.upload, f.upload_mb, f.made, f.pipelines, f.turn, f.way, f.make, f.drain, f.off);
 }
 /// Frames added to the file (a first call's: a new one)
 inline bool csv_write(const char* path, const std::vector<Frame>& frames, bool fresh) {
     std::string all = fresh ? csv_head() : "";
-    all.reserve(all.size() + frames.size() * 112);
+    all.reserve(all.size() + frames.size() * 128);
     char row[256];
     for (const Frame& f : frames) all.append(row, (size_t)std::clamp(csv_row(row, sizeof row, f), 0, (int)sizeof row - 1));
     FILE* f = fopen(path, fresh ? "wb" : "ab");

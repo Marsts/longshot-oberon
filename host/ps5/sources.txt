@@ -1,0 +1,11 @@
+# The source files of host/ps5/ this version builds (recomp/source_files.py). A new one is added here
+fast_mem.c
+hdr_ps5.c
+heap_prof.c
+hos_sdl_ps5.c
+nup_romfs.c
+pad_feel.c
+platform.c
+rc4_stubs.c
+tls_check.c
+win32_ps5.c

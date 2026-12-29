@@ -4,6 +4,10 @@
 // outside them that no bound buffer holds reads 0. Whether the game has such pools was never counted: the census logs each one
 // as it comes into the pool table (the first 30), and at close how many came, their bytes outside and where they lie, before
 // the table is made to reach the whole window.
+// (2026-12-28, TW1) On the console the guest has 64 GB (host/hos.h HOS_GUEST_SPACE): the heap is at 16 GB, and the address regions, handed out from the top
+// down (host/hos_mem.c), are the last 3 GB of the 64: the game's resources, its models' buffers among them. The second window is there: 4 GB from 60 GB. It was
+// the PC's until then, where the console has nothing: a load of the leaner shaders (spirv_lean.h, which look nowhere else) from a model's buffer read 0, and
+// walls were drawn flat (#68).
 // Rules only, no Vulkan: vk_memory.cpp keeps the census (memory_sync, page_table_census_log). tests/test_page_table_census.py
 // runs them.
 #pragma once
@@ -21,7 +25,9 @@ struct PageWindow {
 };
 #ifdef __PROSPERO__
 // (base PS5) the heap at 16 GB (host/hos.h HOS_HEAP_BASE): the first window from there, as spirv_emit_context.cpp's PS5 kGuestPagesBase
-inline constexpr PageWindow kPageWindows[] = {{0x400000000ull, 8ull << 30, 0}, {0x7f00000000ull, 4ull << 30, (8ull << 30) >> 12}};
+// (TW1) and the address regions, 60 to 64 GB. The translated shaders' own lookup still has the PC's second window (its file is what the kept programs are named
+// by): they read no entry of this one, and the leaner ones, which every shader with such a load is made into (spirv_lean.h kHigh), do
+inline constexpr PageWindow kPageWindows[] = {{0x400000000ull, 8ull << 30, 0}, {0xf00000000ull, 4ull << 30, (8ull << 30) >> 12}};
 #else
 inline constexpr PageWindow kPageWindows[] = {{0x1000000000ull, 8ull << 30, 0}, {0x7f00000000ull, 4ull << 30, (8ull << 30) >> 12}};
 #endif

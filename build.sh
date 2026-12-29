@@ -38,7 +38,7 @@ ncores() { if command -v nproc > /dev/null 2>&1; then nproc; else sysctl -n hw.n
 export LC_ALL=C
 
 TITLE_ID=PPSA93339
-VERSION=4.5.0
+VERSION=4.6.0
 # (the game's program as the build lifts it, decompressed: the same from any good dump of 1.1.1)
 EXEFS_SHA256="2591fb99008d0814f8056c3f36b36790048ed857ff0ae2bb3a4c1e37b960a4de  main
 94c154d83cbaca00d092958cc2b3a0494d7308fe49de8cb33ece7e9e67303ea7  main.npdm
@@ -373,6 +373,14 @@ rm -rf -- "$title/prompts" "$title/mods"
 rm -f -- "$title/loading_icon.bin"
 [[ -f $assets/loading_icon.bin ]] && cp -- "$assets/loading_icon.bin" "$title/loading_icon.bin"
 cp -r -- "$root/title/mods" "$title/mods"
+# (SF1, #63) a mod that is there on (<name>) and off (_<name>) at once: this version ships it off, the other is what an older version left in a
+# folder this one was unzipped over (PerfShadow500, up to 1.2.0). That one stays out of the title
+for off in "$title"/mods/_*/; do
+    old=$(basename -- "$off"); old=${old#_}
+    [[ -n $old && -d $title/mods/$old ]] || continue
+    rm -rf -- "${title:?}/mods/$old"
+    note "mods: $old left out: an older version's, this one ships it off (_$old)"
+done
 rm -rf -- "$title/fonts"   # (CJK1: Noto Sans CJK for the menu in Japanese, Korean and Chinese; OFL, its licence beside them)
 [[ -d $root/title/fonts ]] && cp -r -- "$root/title/fonts" "$title/fonts"
 # (2026-12-25) the options defaults are the shipped ones every build, the same way the env file is: before, an ini already in

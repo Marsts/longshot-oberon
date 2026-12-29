@@ -282,6 +282,8 @@ static void big_mark(struct big_chunk *c, unsigned at, unsigned n, int on) {
         at += k, n -= k;
     }
 }
+extern uint64_t hos_ps5_direct_own;   /* (2026-12-28, ROOM1: host/ps5/win32_ps5.c, the title's own direct memory, counted as it is taken and given back) */
+#define OWN(n) __atomic_fetch_add(&hos_ps5_direct_own, (uint64_t)(n), __ATOMIC_RELAXED)
 static int big_map(unsigned i) {   /* (big_mu held) */
     struct big_chunk *c = &big_c[i];
     int64_t phys = 0;
@@ -295,6 +297,7 @@ static int big_map(unsigned i) {   /* (big_mu held) */
         sceKernelReleaseDirectMemory(phys, BIG_CHUNK);
         return 0;
     }
+    OWN(BIG_CHUNK);
     memset(c->used, 0, sizeof c->used);
     c->phys = phys, c->free = BIG_CPAGES, c->fail = BIG_CPAGES + 1, c->idle = 0;
     if (i >= big_top) big_top = i + 1;
@@ -366,6 +369,7 @@ void hos_ps5_heap_trim_all(int now) {
             if (sceKernelMunmap(want, BIG_CHUNK) == 0) {
                 c->phys = sceKernelReserveVirtualRange(&at, BIG_CHUNK, PS5_KERNEL_MAP_FIXED, 64u << 10) == 0 && at == want ? -1 : -2;
                 sceKernelReleaseDirectMemory(phys, BIG_CHUNK);
+                OWN(-(int64_t)BIG_CHUNK);
                 big_mapped -= BIG_CHUNK;
             }
         }
@@ -443,7 +447,7 @@ void *__wrap_ps5p_heap_map(size_t bytes) {
                 to == (void *)at) {
                 memmove(&heap_seg[i + 1], &heap_seg[i], (seg_n - i) * sizeof *heap_seg);
                 heap_seg[i].at = at, heap_seg[i].size = bytes, heap_seg[i].phys = phys, seg_n++;
-                seg_mapped += bytes;
+                seg_mapped += bytes, OWN(bytes);
                 if (seg_mapped > seg_peak) seg_peak = seg_mapped;
                 made = to;
             } else sceKernelReleaseDirectMemory(phys, bytes);
@@ -475,7 +479,7 @@ int __wrap_ps5p_heap_unmap(void *from, size_t bytes) {
             sceKernelMunmap(at, heap_seg[i].size);
             sceKernelReserveVirtualRange(&at, heap_seg[i].size, PS5_KERNEL_MAP_FIXED, 0x4000);
             sceKernelReleaseDirectMemory(heap_seg[i].phys, heap_seg[i].size);
-            seg_mapped -= heap_seg[i].size;
+            seg_mapped -= heap_seg[i].size, OWN(-(int64_t)heap_seg[i].size);
         }
         memmove(&heap_seg[lo], &heap_seg[end], (seg_n - end) * sizeof *heap_seg);
         seg_n -= end - lo;
@@ -617,13 +621,16 @@ static void *heap_report(void *arg) {
         {   /* (who has the title's memory, one line a minute) */
             extern uint64_t radv_ps5_allocated_bytes;
             uint64_t hos_ps5_direct_room(void), hos_ps5_guest_committed(void);
+            void hos_ps5_room_walk_cost(uint32_t *ranges, uint32_t *us, uint32_t *us_most);
+            uint32_t ranges, us, us_most;
+            hos_ps5_room_walk_cost(&ranges, &us, &us_most);
             hos_ps5_klog_now("[ps5] memory: %llu MiB free; the game's pages %llu, the driver's buffers %llu; heap %llu mapped, %llu in "
-                             "use; large blocks' heap %llu mapped, %llu in use (%llu refused, %llu bad frees; BIGHEAP1)",
+                             "use; large blocks' heap %llu mapped, %llu in use (%llu refused, %llu bad frees; BIGHEAP1); the walk over it %.1f ms, %.1f at most, %u ranges (ROOM2)",
                              (unsigned long long)(hos_ps5_direct_room() >> 20), (unsigned long long)(hos_ps5_guest_committed() >> 20),
                              (unsigned long long)(__atomic_load_n(&radv_ps5_allocated_bytes, __ATOMIC_RELAXED) >> 20),
                              (unsigned long long)(st.mapped_bytes >> 20), (unsigned long long)(st.in_use_bytes >> 20),
                              (unsigned long long)(big_mapped >> 20), (unsigned long long)(big_in_use >> 20),
-                             (unsigned long long)big_refused, (unsigned long long)big_bad);
+                             (unsigned long long)big_refused, (unsigned long long)big_bad, us / 1e3, us_most / 1e3, ranges);
         }
         int64_t live[SITES], all = 0;
         for (unsigned i = 0; i < SITES; i++) {

@@ -31,7 +31,9 @@ import kit       # noqa: E402  (recomp: the lift's paths)
 import rtgen     # noqa: E402  (the 64-bit guest window's runtime header)
 import logo_rgba  # noqa: E402
 import ui_fonts   # noqa: E402  (the overlays' bundled fonts, compiled in)
+import fsr4_sets   # noqa: E402  (F4L1: FSR 4 Lite's programs, compiled in)
 import version   # noqa: E402
+import source_files   # noqa: E402  (SF1: the sources a folder's sources.txt names, not every file that lies there)
 import fp_native  # noqa: E402  (RX_FP_NATIVE: the lifted code's floats as host floats, recomp/fp_native.py)
 
 # (the SDK ps5/build-title.sh installs at its pinned revision; before it did, PS5_VulkanTemplate's)
@@ -205,9 +207,9 @@ def jobs_for(rt64, gen_dir):
             # (Longshot rc.4's crash window, a helper process the game starts, and its restart, an execve of itself: neither
             # is possible on the console, host/ps5/rc4_stubs.c answers for them)
             "hos_crash_dialog.c", "hos_relaunch.c"} | (set() if "gen" in (vk_pgo, os.environ.get("PS5_PGO")) else {"pgo_rt.c"})
-    host = [os.path.join(HOST, f) for f in sorted(os.listdir(HOST)) if f.endswith(".c") and f not in skip] + \
+    host = [os.path.join(HOST, f) for f in source_files.names(HOST, ".c") if f not in skip] + \
         [os.path.join(POSIX, f) for f in ("win32_posix.c", "display_sdl.c", "linux_stubs.c")] + \
-        [os.path.join(PS5, f) for f in sorted(os.listdir(PS5)) if f.endswith(".c")]
+        source_files.paths(PS5, ".c")
     stamp = version.define(ROOT)
     for s in host:
         rel = os.path.relpath(s, HOST).replace(os.sep, "_")[:-2]
@@ -269,6 +271,7 @@ def jobs_for(rt64, gen_dir):
         out.append((os.path.join(imgui, *f.split("/")), os.path.join(OUT, "obj", "vk_imgui_" + os.path.basename(f)[:-4] + ".o"),
                     vfl + imgui_fl, imgui_digest))
     out.append((os.path.join(gen_dir, "ui_fonts.cpp"), os.path.join(OUT, "obj", "vk_ui_fonts.o"), COMMON + ["-O0", "-w"], ""))
+    out.append((os.path.join(gen_dir, "fsr4_lite_sets.cpp"), os.path.join(OUT, "obj", "vk_fsr4_lite_sets.o"), COMMON + ["-O0", "-w"], ""))
     # (base PS5) PS5_VK_PGO=gen: the renderer's own files (not Eden's recompiler, sirit or Dear ImGui) count their branches, and
     # host/pgo_rt.c writes them in the format clang 18 reads (HOS_PGO=<file> in the env file; <file>.dump put beside it writes
     # it). PS5_VK_PGO=<.profdata> (llvm-profdata-18 merge of that file): built with that profile. klog_15, the town: the
@@ -377,6 +380,7 @@ def main():
     gen_dir = os.path.join(OUT, "gen")
     logo_rgba.write(os.path.join(gen_dir, "longshot_logo.h"))
     ui_fonts.write(os.path.join(gen_dir, "ui_fonts.cpp"))
+    fsr4_sets.write(os.path.join(gen_dir, "fsr4_lite_sets.cpp"))
     jobs = jobs_for(rt64, gen_dir)
     # the longest first (the lifted chunks), so no long compile is left alone at the end
     jobs.sort(key=lambda j: -os.path.getsize(j[0]))

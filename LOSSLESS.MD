@@ -1,8 +1,8 @@
 # Lossless Scaling frame generation on the PS5
 
 Since 4.0.0 the frame between each two of the game's frames can be made by **Lossless Scaling's** frame generation,
-running on the base PS5 next to AMD FSR 3.1's. It is the preferred way to play: the game runs at a locked 30 and the TV
-shows 60.
+running on the base PS5 next to AMD FSR 3.1's. It is optional: since 4.5.0 the game runs at its own 60, which is the way to play. Frame
+generation takes that 60 up to 120 on a 120 Hz TV (experimental), or shows 60 from a locked 30, as before 4.5.0.
 
 Lossless Scaling works from the finished pictures alone. That makes it strong where a game has no motion data to offer
 (smoke, sparks, water, leaves) and weak where a picture cannot be followed: fast camera turns, repeating patterns, edges of
@@ -35,6 +35,8 @@ makes the frames.
    `/data/homebrew/PPSA93339/lossless/Lossless.dll`
 4. Start the title and press **Touchpad + Options**. In **Graphics**, set **Frame generation** to `2x` and
    **Frame generation by** to `Lossless Scaling`.
+5. For 120, leave **Game frame rate cap** at `Unlocked` and turn **Frame generation to 120 Hz** on. On a 60 Hz TV set the cap to `30 fps locked`:
+   with the game at its own 60 there is nothing for a made frame to fill.
 
 The choice is saved and changes at once, also while playing. If the file is missing, or is a version without the expected
 shaders, the menu row says so and FSR 3.1 makes the frames as before. It was tested with the `Lossless.dll` of Lossless
@@ -221,7 +223,7 @@ Nothing needs to be changed. These lines can be added to `longshot_env.txt` for 
 - **2x only:** one made frame between each two of the game's.
 - **A made frame is still a guess.** Very fast movement close to the camera can show small faults at edges, and a few stray
   pixels around the hero are possible in the fastest part of a 180 degree turn.
-- **The Upscaler stays on AMD FSR 3.1** (the shipped setting). It is what provides the depth and character motion the guide
+- **The Upscaler stays on AMD FSR 4 or AMD FSR 3.1** (AMD FSR 4 is the shipped default). It is what provides the depth and character motion the guide
   needs.
 
 ---

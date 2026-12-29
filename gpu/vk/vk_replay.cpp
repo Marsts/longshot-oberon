@@ -417,6 +417,22 @@ std::atomic<uint64_t> q_values{0};   // the fence values handed out (a submit or
 const bool rec_thread_hook = (::mkwvk::rec::g_thread_start_hook = [] {
     SetThreadDescription(GetCurrentThread(), L"mkw_vk recorder");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#ifdef __PROSPERO__
+    {   // (2026-12-28, RP3) The call above does nothing on the console (RP1): the recorder went at the priority of the game's threads, and one of those on its core
+        // kept it waiting to the end of its turn, up to 8 ms, with the render thread behind it once the ring was full (newyears.log: 226 times in 530 s, 4 ms each).
+        // Before the game's threads now, after the two that start the GPU's work, which share its core: RX_VK_RECORDER_PRIO=<steps>
+        const char* e = getenv("RX_VK_RECORDER_PRIO");
+        // (RP3b: off again. It is made by the render thread and has that one's priority from the start, the same as the submit thread's: above that it kept
+        // the GPU's work from being handed over)
+        const int steps = e && *e ? std::max(0, atoi(e)) : 0;
+        int was = 0, now = 0;
+        if (steps && scePthreadGetprio && scePthreadSetprio && scePthreadGetprio(pthread_self(), &was) == 0) {
+            const int r = scePthreadSetprio(pthread_self(), std::max(256, was - steps));
+            scePthreadGetprio(pthread_self(), &now);
+            ::mkwvk::logf("vk: the recorder at priority %d (was %d; %s) (RP3, RX_VK_RECORDER_PRIO)", now, was, r == 0 ? "raised" : "not raised");
+        }
+    }
+#endif
     const char* pin = getenv("RX_VK_RECORDER_PIN");
     if (!pin || !*pin) return;
     const uint64_t reserved = host && host->reserved_cpus ? host->reserved_cpus() : 0;
@@ -602,6 +618,10 @@ void submits_window_done() {   // (the present of the last copy was called)
 }
 }  // namespace
 void queue_send_locked();   // (below: what is held, sent without a wait for its submit)
+#ifdef __PROSPERO__
+extern "C" uint64_t hos_ps5_direct_room(void);   // (host/ps5/win32_ps5.c)
+uint64_t ps5_tex_reserve();                      // (vk_texture.cpp)
+#endif
 namespace {
 
 struct Recording {
@@ -8669,7 +8689,12 @@ void status_tick() {
     const bool line = frames % sl::kEvery == 0;
     const int mode = line ? temporal_status(dlss, sizeof dlss) : temporal_mode();   // (temporal_status: since the last line, so only for one)
     static bool over = false;
-    if (known && sl::crossed(over, used, allowed)) {
+#ifdef __PROSPERO__   // (RP2: the console gives no allowance, its 3 GB are a line of this port's own: a warning only where memory is short in earnest)
+    const bool short_of_it = hos_ps5_direct_room() < ps5_tex_reserve();
+#else
+    constexpr bool short_of_it = true;
+#endif
+    if (known && short_of_it && sl::crossed(over, used, allowed)) {
         char w[200];
         sl::over_text(w, sizeof w, used, allowed, mode);
         logf("%s", w);
@@ -9741,7 +9766,11 @@ void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkI
     std::lock_guard lk(present_image_mu);
     const int64_t pt0 = present_times_on() ? prof_now() : 0;   // (2026-11-23: present_times_note)
     static int hdr_was = -1;   // (the Insert menu's HDR as the swapchain was made for it; -1: not yet looked at)
+#ifdef __PROSPERO__
+    constexpr bool hdr_changed = false;   // (HDR1: on or off is settled with the run's first swapchain, vk_main.cpp; Expanded and Native share it)
+#else
     const bool hdr_changed = hdr_was >= 0 && hdr_was != opts.hdr;   // (turned on or off: the swapchain's format)
+#endif
     if (hdr_was < 0) hdr_was = opts.hdr;
     static int vsync_was = -1;   // (the V-Sync row as the swapchain was made for it: its present mode)
     // (and frame generation's multiplier, swapchain_framegen: a spare image a frame; and swapchain_dlssg: FIFO under V-Sync
@@ -11110,7 +11139,7 @@ void frame_times_present() {
     if (!on) return;
     frame_mark(2);
     struct Last {
-        int64_t at, replay, record, room, gpu, main_record, main_gpu, main_late, draws, dispatches, pipelines, uploads, bytes, upload_ns, made;
+        int64_t at, replay, record, room, gpu, main_record, main_gpu, main_late, draws, dispatches, pipelines, uploads, bytes, upload_ns, made, make_ns, drain, cpu;
     };
     draw_runs_present(presents);   // (RUN1)
     static Last was{};
@@ -11121,6 +11150,10 @@ void frame_times_present() {
     draw_stats(&now.draws, &skipped, &now.dispatches, &now.pipelines);
     texture_stats(&now.uploads, &astc, &now.bytes);
     now.upload_ns = texture_upload_ns(), now.made = (int64_t)texture_made();
+    now.make_ns = texture_make_ns(), now.drain = rec::waited_ns();   // (FL2)
+#ifdef __PROSPERO__
+    if (timespec c; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c) == 0) now.cpu = (int64_t)c.tv_sec * 1000000000 + c.tv_nsec;   // (this thread's time on a core)
+#endif
     if (!diag_busy) gs_pace.present(st_gpu_ns, now.record);   // (TURBO10, GS1)
     gs_presents++, gs_paced += gs_pace.gpu();
     const auto ms = [](int64_t a, int64_t b) { return (float)((a >= b ? a - b : a) / 1e6); };   // (some of them are counted anew at each log)
@@ -11131,6 +11164,8 @@ void frame_times_present() {
     f.draws = (int32_t)(now.draws - was.draws), f.dispatches = (int32_t)(now.dispatches - was.dispatches), f.pipelines = (int32_t)(now.pipelines - was.pipelines);
     f.uploads = (int32_t)(now.uploads - was.uploads), f.upload = ms(now.upload_ns, was.upload_ns), f.upload_mb = (float)((now.bytes - was.bytes) / 1048576.0);
     f.made = (int32_t)(now.made - was.made), f.way = ra_way;
+    f.make = ms(now.make_ns, was.make_ns), f.drain = ms(now.drain, was.drain);   // (FL2)
+    if (now.cpu) f.off = std::max(0.0f, f.replay - ms(now.cpu, was.cpu));
     static float looked[3];
     static uint64_t looked_at = 0;
     float look[3];
@@ -12005,6 +12040,11 @@ void fill_replay_table(MkwVkRenderer& t) {
         if (id == HOS_OPT_DISCORD) return opts.discord != 0;
         if (id == HOS_OPT_VOLUME) return opts.volume;
         if (id == HOS_OPT_AUDIO_OUTPUT) return opts.audio_output;
+        if (id == HOS_OPT_PAD_SPEAKER) return opts.pad_speaker;
+        if (id == HOS_OPT_PAD_SPEAKER_VOLUME) return opts.pad_speaker_volume;
+        if (id == HOS_OPT_PAD_HD_RUMBLE) return opts.pad_hd_rumble;   // (HAP1)
+        if (id == HOS_OPT_PAD_LIGHT) return opts.pad_light;
+        if (id == HOS_OPT_PAD_TRIGGERS) return opts.pad_triggers;
         if (id == HOS_OPT_MUTE_BACKGROUND) return opts.mute_background;
         if (id == HOS_OPT_DISABLE_CAMERA_CENTERING) return opts.disable_camera_centering;
         if (id == HOS_OPT_TEXT_SIZE) return opts.text_size;

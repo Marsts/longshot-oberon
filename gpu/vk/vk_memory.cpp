@@ -6301,11 +6301,11 @@ BufferRef memory_co_bind_slow(uint64_t gpu, uint64_t size, uint64_t align, bool 
         uint32_t gen = 0, wgen = 0;
         BufferRef ref{};
     };
-    static Last lasts[16];
+    static Last lasts[128];   // (2026-12-28: 16 held a pass's blocks, not a big place's 2,900 such binds of 700 copies a frame. The idea dpatzos')
     OverlapSnapRing& ring = overlap_snap_ring();
     const uint64_t view = cap_view_gen.load(std::memory_order_relaxed);
     const uint32_t wgen = mem_overlap_gpu_wgen.load(std::memory_order_relaxed);
-    Last& l = lasts[(gpu >> 8 ^ size >> 4) & 15];
+    Last& l = lasts[(gpu >> 8 ^ size >> 4) & 127];
     if (l.gpu == gpu && l.size == size && l.gen == ring.dedup_gen && l.view == view && l.wgen == wgen && l.ref.buffer &&
         l.ref.offset % std::max<uint64_t>(align, 16) == 0) {
         co_st.snaps++;

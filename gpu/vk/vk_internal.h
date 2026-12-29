@@ -372,6 +372,9 @@ bool memory_co_learned(uint64_t gpu, uint64_t size);
 uint32_t spirv_lean_passes();
 void spirv_lean_code(VkShaderModuleCreateInfo& ci, std::vector<uint32_t>& kept);
 uint64_t pipe_files_stamp();
+uint64_t pipe_files_stamp_kept();                        // (LK1: the version's before, whose files are taken over: spirv_lean.h kKept)
+struct Program;
+bool spirv_lean_changed(const Program& p);               // (LK1: whether p's pipelines of that version are for nothing)
 std::string pipe_files_path(const char* name);
 void spirv_lean_log();
 /// gpu_buffer_bind for reading, of a range the CPU writes at times (a copy while g_co_all) and of a mesh it seldom does
@@ -741,6 +744,9 @@ std::string device_report_text();
 int shot_ask_next(const char* path, void (*done)(void* ctx, int64_t present, int ok), void* ctx);
 
 bool create_swapchain(uint32_t width, uint32_t height);
+#ifdef __PROSPERO__
+int hdr_sdr_why();   // (vk_main.cpp, HDR1: why the picture is SDR with HDR on: 0 it is not; 1 HOS_PS5_HDR=0, 2 param.json, 3 the display, 4 the console refused)
+#endif
 void present_thread_drain();   // (vk_replay.cpp: the presenter thread's present made, RX_VK_PRESENT_THREAD)
 int swapchain_framegen();   // (vk_main.cpp: frame generation's fixed multiplier as the swapchain is made for it, 0 none)
 bool swapchain_dlssg();     // (vk_main.cpp: and DLSS-G makes its sets: V-Sync Auto's FIFO)

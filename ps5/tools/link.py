@@ -108,6 +108,8 @@ def main():
     flags += ["--wrap=sceAgcDriverSubmitDcb", "--wrap=sceAgcSuspendPoint"]   # (KP1: host/ps5/win32_ps5.c)
     flags += ["--wrap=ps5p_heap_map", "--wrap=ps5p_heap_unmap", "--wrap=ps5_heap_stats"]   # (HP2M: host/ps5/heap_prof.c)
     flags.append("--wrap=radv_ps5_memory_free")   # (DF1: host/ps5/win32_ps5.c)
+    flags += ["--wrap=radv_ps5_queue_poll", "--wrap=radv_ps5_queue_wait_seq"]   # (SEQ1: host/ps5/win32_ps5.c)
+    flags += ["--wrap=sceVideoOutOpen", "--wrap=sceVideoOutSetBufferAttribute2", "--wrap=sceVideoOutRegisterBuffers2"]   # (HDR1: host/ps5/hdr_ps5.c)
     for name in ("malloc", "calloc", "realloc", "free", "posix_memalign", "aligned_alloc", "memalign", "malloc_usable_size",
                  "reallocf", "reallocarray", "getline", "getdelim"):
         flags.append("--wrap=" + name)

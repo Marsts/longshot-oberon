@@ -981,7 +981,11 @@ bool hud_scene(VkCommandBuffer cmd, int cur, uint32_t sw, uint32_t sh, int x0, i
              "upscale (%ux%u, crop %ux%u, format %d), laid over them by how see-through it is (HUD1)",
              hud.pw, hud.ph, w, h, (int)hud.format);
     }
+#ifdef __PROSPERO__   // (HDR1: Expanded's frames are the SDR ones up to the present, and Native's do not come here (pq, above): the 8-bit layer for both)
+    hud.layered = hud_layer(cmd, hx0, hy0, w, h, false);
+#else
     hud.layered = hud_layer(cmd, hx0, hy0, w, h, dev.hdr || opts.hdr != 0);
+#endif
     hud.prev = hud.layered;   // (a fit uses the pair before only if its layer ran)
     hud.k ^= 1;
     hud.scened++;

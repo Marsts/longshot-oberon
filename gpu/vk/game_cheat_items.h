@@ -6,52 +6,52 @@
 #ifndef GAME_CHEAT_ITEMS
 #define GAME_CHEAT_ITEMS(GAME_SECTION, GAME_ITEM) \
     GAME_SECTION("Equipment") \
-    GAME_ITEM("Small Sword", "Weapon_Sword_Ko" "kiri", 0) \
-    GAME_ITEM("Hero's Sword", "Weapon_Sword_Master", 0) \
+    GAME_ITEM("Kokiri Sword", "Weapon_Sword_Ko" "kiri", 0) \
+    GAME_ITEM("Master Sword", "Weapon_Sword_Master", 0) \
     GAME_ITEM("Giant's Knife", "Weapon_Sword_Giant", 0) \
-    GAME_ITEM("Giant's Sword", "Weapon_Sword_Bigg" "oron", 0) \
-    GAME_ITEM("Wooden Shield", "Weapon_Shield_De" "ku", 0) \
-    GAME_ITEM("Steel Shield", "Weapon_Shield_Hy" "lian", 0) \
+    GAME_ITEM("Biggoron's Sword", "Weapon_Sword_Bigg" "oron", 0) \
+    GAME_ITEM("Deku Shield", "Weapon_Shield_De" "ku", 0) \
+    GAME_ITEM("Hylian Shield", "Weapon_Shield_Hy" "lian", 0) \
     GAME_ITEM("Mirror Shield", "Weapon_Shield_Mirror", 0) \
-    GAME_ITEM("Red Tunic", "Armor_Adult_Go" "ron", 0) \
-    GAME_ITEM("Blue Tunic", "Armor_Adult_Zo" "ra", 0) \
+    GAME_ITEM("Goron Tunic", "Armor_Adult_Go" "ron", 0) \
+    GAME_ITEM("Zora Tunic", "Armor_Adult_Zo" "ra", 0) \
     GAME_ITEM("Iron Boots", "Armor_Adult_HeavyBoot", 0) \
     GAME_ITEM("Hover Boots", "Armor_Adult_HoverBoot", 0) \
     GAME_SECTION("Items") \
-    GAME_ITEM("Sticks", "Item_De" "kuStick", 1) \
-    GAME_ITEM("Nuts", "Item_De" "kuNut", 1) \
+    GAME_ITEM("Deku Sticks", "Item_De" "kuStick", 1) \
+    GAME_ITEM("Deku Nuts", "Item_De" "kuNut", 1) \
     GAME_ITEM("Bombs", "Item_Bomb", 1) \
-    GAME_ITEM("Rolling Bombs", "Item_Bo" "mbchu", 1) \
-    GAME_ITEM("Slingshot", "Weapon_Range_SlingShot", 0) \
-    GAME_ITEM("Seeds", "Item_De" "kuSeed", 1) \
-    GAME_ITEM("Bow", "Weapon_Range_Bow", 0) \
+    GAME_ITEM("Bombchus", "Item_Bo" "mbchu", 1) \
+    GAME_ITEM("Fairy Slingshot", "Weapon_Range_SlingShot", 0) \
+    GAME_ITEM("Deku Seeds", "Item_De" "kuSeed", 1) \
+    GAME_ITEM("Fairy Bow", "Weapon_Range_Bow", 0) \
     GAME_ITEM("Arrows", "Item_Arrow_Normal", 1) \
     GAME_ITEM("Fire Arrow", "Item_Arrow_Fire", 0) \
     GAME_ITEM("Ice Arrow", "Item_Arrow_Ice", 0) \
     GAME_ITEM("Light Arrow", "Item_Arrow_Light", 0) \
-    GAME_ITEM("Fire Spell", "Item_Di" "nFire", 0) \
-    GAME_ITEM("Wind Spell", "Item_Fa" "roreWind", 0) \
-    GAME_ITEM("Shield Spell", "Item_Na" "yruLove", 0) \
-    GAME_ITEM("Small Flute", "Item_Oc" "arina_Fa" "iry", 0) \
-    GAME_ITEM("Blue Flute", "Item_Oc" "arina_Time", 0) \
+    GAME_ITEM("Din's Fire", "Item_Di" "nFire", 0) \
+    GAME_ITEM("Farore's Wind", "Item_Fa" "roreWind", 0) \
+    GAME_ITEM("Nayru's Love", "Item_Na" "yruLove", 0) \
+    GAME_ITEM("Fairy Ocarina", "Item_Oc" "arina_Fa" "iry", 0) \
+    GAME_ITEM("Ocarina of Time", "Item_Oc" "arina_Time", 0) \
     GAME_ITEM("Hookshot", "Item_Hookshot", 0) \
     GAME_ITEM("Longshot", "Item_Longshot", 0) \
     GAME_ITEM("Boomerang", "Item_Boomerang", 0) \
-    GAME_ITEM("Magic Lens", "Item_GlassTruth", 0) \
+    GAME_ITEM("Lens of Truth", "Item_GlassTruth", 0) \
     GAME_ITEM("Magic Beans", "Item_MagicBean", 1) \
-    GAME_ITEM("Hammer", "Item_Hammer", 0) \
+    GAME_ITEM("Megaton Hammer", "Item_Hammer", 0) \
     GAME_ITEM("Empty Bottle", "Item_Bottle", 1) \
     GAME_SECTION("Masks") \
-    GAME_ITEM("Fox Mask", "Armor_Child_Mask_Ke" "aton", 0) \
+    GAME_ITEM("Keaton Mask", "Armor_Child_Mask_Ke" "aton", 0) \
     GAME_ITEM("Skull Mask", "Armor_Child_Mask_Skull", 0) \
     GAME_ITEM("Spooky Mask", "Armor_Child_Mask_Spooky", 0) \
     GAME_ITEM("Bunny Hood", "Armor_Child_Mask_Bunny", 0) \
-    GAME_ITEM("Rock Mask", "Armor_Child_Mask_Go" "ron", 0) \
-    GAME_ITEM("Water Mask", "Armor_Child_Mask_Zo" "ra", 0) \
-    GAME_ITEM("Desert Mask", "Armor_Child_Mask_Ge" "rudo", 0) \
+    GAME_ITEM("Goron Mask", "Armor_Child_Mask_Go" "ron", 0) \
+    GAME_ITEM("Zora Mask", "Armor_Child_Mask_Zo" "ra", 0) \
+    GAME_ITEM("Gerudo Mask", "Armor_Child_Mask_Ge" "rudo", 0) \
     GAME_ITEM("Mask of Truth", "Armor_Child_Mask_Truth", 0) \
     GAME_SECTION("Upgrades") \
-    GAME_ITEM("Strength Bracelet", "Item_Gauntlet_Go" "ron", 0) \
+    GAME_ITEM("Goron's Bracelet", "Item_Gauntlet_Go" "ron", 0) \
     GAME_ITEM("Silver Gauntlets", "Armor_Adult_Gauntlet_Silver", 0) \
     GAME_ITEM("Golden Gauntlets", "Armor_Adult_Gauntlet_Gold", 0) \
     GAME_ITEM("Silver Scale", "Item_Scale_Silver", 0) \
@@ -71,20 +71,20 @@
     GAME_ITEM("Double Magic", "Item_Fa" "iryBless_MPDouble", 0) \
     GAME_ITEM("Double Defense", "Item_Fa" "iryBless_DefenseDouble", 0) \
     GAME_SECTION("Quest") \
-    GAME_ITEM("Green Stone", "Item_Stone_Forest", 0) \
-    GAME_ITEM("Red Stone", "Item_Stone_Fire", 0) \
-    GAME_ITEM("Blue Stone", "Item_Stone_Water", 0) \
+    GAME_ITEM("Kokiri's Emerald", "Item_Stone_Forest", 0) \
+    GAME_ITEM("Goron's Ruby", "Item_Stone_Fire", 0) \
+    GAME_ITEM("Zora's Sapphire", "Item_Stone_Water", 0) \
     GAME_ITEM("Forest Medallion", "Item_Medal_Forest", 0) \
     GAME_ITEM("Fire Medallion", "Item_Medal_Fire", 0) \
     GAME_ITEM("Water Medallion", "Item_Medal_Water", 0) \
     GAME_ITEM("Shadow Medallion", "Item_Medal_Shadow", 0) \
     GAME_ITEM("Spirit Medallion", "Item_Medal_Spirit", 0) \
     GAME_ITEM("Light Medallion", "Item_Medal_Light", 0) \
-    GAME_ITEM("Lullaby", "Item_Melody_Ze" "ldaLullaby", 0) \
-    GAME_ITEM("Horse Song", "Item_Melody_Ep" "onaSong", 0) \
-    GAME_ITEM("Forest Song", "Item_Melody_Sa" "riaSong", 0) \
-    GAME_ITEM("Day Song", "Item_Melody_SunSong", 0) \
-    GAME_ITEM("Time Song", "Item_Melody_TimeSong", 0) \
+    GAME_ITEM("Zelda's Lullaby", "Item_Melody_Ze" "ldaLullaby", 0) \
+    GAME_ITEM("Epona's Song", "Item_Melody_Ep" "onaSong", 0) \
+    GAME_ITEM("Saria's Song", "Item_Melody_Sa" "riaSong", 0) \
+    GAME_ITEM("Sun's Song", "Item_Melody_SunSong", 0) \
+    GAME_ITEM("Song of Time", "Item_Melody_TimeSong", 0) \
     GAME_ITEM("Song of Storms", "Item_Melody_StormSong", 0) \
     GAME_ITEM("Minuet of Forest", "Item_Melody_ForestMinuet", 0) \
     GAME_ITEM("Bolero of Fire", "Item_Melody_FireBolero", 0) \
@@ -92,9 +92,9 @@
     GAME_ITEM("Nocturne of Shadow", "Item_Melody_ShadowNocturne", 0) \
     GAME_ITEM("Requiem of Spirit", "Item_Melody_SpiritRequiem", 0) \
     GAME_ITEM("Prelude of Light", "Item_Melody_LightPrelude", 0) \
-    GAME_ITEM("Rumble Stone", "Item_AgonyStone", 0) \
-    GAME_ITEM("Desert Card", "Item_Token_Ge" "rudo", 0) \
-    GAME_ITEM("Gold Tokens", "Item_Token_Gold", 1)
+    GAME_ITEM("Stone of Agony", "Item_AgonyStone", 0) \
+    GAME_ITEM("Gerudo's Card", "Item_Token_Ge" "rudo", 0) \
+    GAME_ITEM("Gold Skulltula Tokens", "Item_Token_Gold", 1)
 #endif
 
 /* (other spellings the game might use for the same item: logged once by the game side for checking) */

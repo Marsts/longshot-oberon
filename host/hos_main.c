@@ -1838,6 +1838,10 @@ void hos_game_lift_player(Ctx *c, uint64_t actor) {
     game_update_player_cheats(c, actor, components);
     void hos_game_state_tap(uint64_t actor);   /* the control bridge's copied snapshot and per-connection samples */
     hos_game_state_tap(actor);
+#ifdef __PROSPERO__
+    void hos_ps5_feel_tap(uint64_t actor);   /* (HAP1: ps5/pad_feel.c, the light bar and the triggers) */
+    hos_ps5_feel_tap(actor);
+#endif
     ReleaseSRWLockExclusive(&cheats_lock);
 #endif
 }

@@ -248,6 +248,7 @@ bool texture_gpu_written_ever(uint64_t gpu, uint64_t size);   // (longshot) its 
 int texture_flush_to_guest(uint64_t gpu, uint64_t size);
 size_t texture_count();
 int64_t texture_upload_ns();   // (TURBO8, FL1: the time in uploads since the start)
+int64_t texture_make_ns();     // (FL2: and in making textures, uploads in it)
 uint64_t texture_made();
 void texture_unswizzle_stats(int64_t* bytes, int64_t* ns);
 uint64_t texture_bytes();

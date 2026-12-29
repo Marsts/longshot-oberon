@@ -355,7 +355,10 @@ int hos_sdl_pads_list(int32_t *ids, int *opens, int max) {
 void *hos_sdl_pad_open(int what) { (void)what; return &pad_token; }
 void hos_sdl_pad_close(void *pad) { (void)pad; }
 int hos_sdl_pad_connected(void *pad) { (void)pad; return (pad_players() & 1) != 0; }
-void hos_sdl_pads_update(void) { pad_poll(&pad_now); }
+/* (HAP1: pad_feel.c) */
+void hos_ps5_feel_poll(void);
+int hos_ps5_feel_plays(void);
+void hos_sdl_pads_update(void) { pad_poll(&pad_now), hos_ps5_feel_poll(); }
 int hos_sdl_pad_button(void *pad, int button) {
     (void)pad;
     /* SOUTH EAST WEST NORTH BACK GUIDE START LSTICK RSTICK LSHOULDER RSHOULDER UP DOWN LEFT RIGHT: the touch pad's click
@@ -375,6 +378,7 @@ const char *hos_sdl_pad_name(void *pad) { (void)pad; return "DualSense"; }
 int32_t hos_sdl_pad_id(void *pad) { (void)pad; return 1; }
 void hos_sdl_pad_rumble(void *pad, uint16_t low, uint16_t high, uint32_t ms) {
     (void)pad, (void)ms;
+    if (hos_ps5_feel_plays()) return;   /* (HAP1: the voice coils have it) */
     pad_vibrate(low / 65535.0f, high / 65535.0f);
 }
 int hos_sdl_pad_type(void *pad) { (void)pad; return 0; }

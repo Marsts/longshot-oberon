@@ -122,6 +122,11 @@ struct Options {
     int budget = 0;       // the preset the settings came from, kept when another row turns the preset to Custom: Minimum's (1)
                           // trims the textures' mips on a small card (vk_texture.cpp low_vram_texture_mips). Saved as memory_budget;
                           // 0: none. No preset or row sets the VRAM budgets: one rule by the card (texture_budget.h, mirror_budget.h)
+    int pad_speaker = 0;           // (2026-12-28, SPK1) the PS5's Controller speaker: 0 off, 1 the sounds of the menus, the guide, pick-ups and items from the controller, 2 from the TV as well (host/pad_speaker.c)
+    int pad_speaker_volume = 100;  // how loud, in percent
+    int pad_hd_rumble = 0;         // (2026-12-28, HAP1: host/ps5/pad_feel.c) the PS5's HD rumble: 1 the game's vibration on the DualSense's voice coils
+    int pad_light = 0;             // and its light bar: 1 the hearts
+    int pad_triggers = 0;          // and its triggers: 1 they answer to the bow, the hook and the rod
     int audio_output = 0; // (longshot) the speakers the game mixes for: 0 Auto (the default output's), 1 Stereo, 2 5.1, 3 Mono; layout read at the start (host/nn_audio.c; HOS_AUDIO_CHANNELS)
     int discord = 1;   // (longshot) the Discord status (host/discord_rpc.c): 1 on, shown while a Discord client runs on this PC
     int debug_tools = 0;   // (longshot) the Debug tab's tools (#785: flight, free camera, teleport, inventory): 0 off; HOS_GAME_CHEATS=1 also turns them on

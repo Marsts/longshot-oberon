@@ -50,6 +50,7 @@ import lifted_c
 import rtgen
 import logo_rgba
 import object_store
+import source_files   # (SF1)
 import ui_fonts
 import toolchain
 import third_party_objects
@@ -565,7 +566,7 @@ def vk_sources():
     for sub in ("eden", os.path.join("sirit", "src")):
         for d, _, files in os.walk(os.path.join(vk, sub)):
             out += [os.path.join(d, f) for f in files if f.endswith(".cpp")]
-    out += [os.path.join(vk, f) for f in os.listdir(vk) if f.endswith(".cpp") and f != NGX_MSVC_RT]
+    out += [os.path.join(vk, f) for f in source_files.names(vk, ".cpp") if f != NGX_MSVC_RT]   # (SF1)
     vc = os.path.join(GPU, "third_party", "suyu", "video_core")
     out += [os.path.join(vc, "textures", f) for f in ("decoders.cpp", "astc.cpp")]   # (suyu's unswizzle and ASTC decoder)
     return sorted(out)
@@ -1469,7 +1470,7 @@ def main():
         srcs += [os.path.join(gen, f) for f in ("a64_stubs.c", "hos_image.c", "nvn2_exports.c")]
         # (EvilO) host/rx_nowgpu.c stands in for the WebGPU renderer, which is built no more (the Vulkan back end is the
         # only renderer); Linux has its own stand-ins, host/posix/linux_stubs.c
-        host_srcs = sorted(os.path.join(HOST, f) for f in os.listdir(HOST) if f.endswith(".c") and (f != "pgo_rt.c" or PGO == "gen")
+        host_srcs = sorted(os.path.join(HOST, f) for f in source_files.names(HOST, ".c") if (f != "pgo_rt.c" or PGO == "gen")   # (SF1)
                            and not (LINUX and f in ("display.c", "mf_av1.c", "rx_nowgpu.c"))
                            and (f != "dav1d_av1.c" or dav1d_windows()))
         if LINUX:   # (the window on SDL2, the Win32 calls on POSIX, no Media Foundation)

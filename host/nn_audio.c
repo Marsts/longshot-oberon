@@ -36,10 +36,16 @@
 #endif
 #include "options_path.h"   /* (longshot_options.ini, au_menu_output) */
 #include "audio_output_devices.h"
+#include "audio_source.h"   /* (longshot) the sounds' routes for the controller speaker */
+#include "pad_speaker.h"    /* (PS5 port) the DualSense speaker on the console audio port */
 #ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
 #include "../gpu/vk/compat/longshot_env.h"
 #endif
 
+void hos_audio_source_load_async(void);
+int hos_audio_source_ready(void);
+int hos_audio_source_of(uint64_t data, uint32_t *crc);
+int hos_audio_source_trace(void);
 void hos_system_event_init(uint64_t key, int autoclear);
 void hos_system_event_signal(uint64_t key);
 
@@ -59,7 +65,7 @@ enum { K_VOICE = 1, K_MIX, K_SPLITTER, K_SINK, K_POOL, K_EFFECT, K_CONFIG, K_AUX
 enum { FMT_INVALID, FMT_PCM8, FMT_PCM16, FMT_PCM24, FMT_PCM32, FMT_FLOAT, FMT_ADPCM };
 enum { PLAY_STARTED, PLAY_STOPPED, PLAY_PAUSED };
 enum { DEST_NONE, DEST_MIX, DEST_SPLITTER };
-typedef struct { uint64_t buffer, size; int32_t start, end; int loop; uint64_t context; } WB;
+typedef struct { uint64_t buffer, size; int32_t start, end; int loop; uint64_t context; int source; } WB;
 
 typedef struct {
     int used, released, final_mix, buffers;    /* (released: by the game, until the next update applies it) */
@@ -107,6 +113,7 @@ typedef struct {
     float split_bq_z[MAX_SPLIT_DESTS][2][MAX_CH][2];
     uint64_t split_bq_epoch[MAX_SPLIT_DESTS][2];
     int dropped;
+    int source;                                /* (longshot) the route of the sound it plays (0 none), for the controller speaker */
 } Voice;
 
 static CRITICAL_SECTION lock;
@@ -192,6 +199,7 @@ static WB read_wb(uint64_t p) {
     w.end = (int32_t)G32(p + 0x14);
     w.loop = *(uint8_t *)GP(p + 0x18);
     w.context = G64(p + 0x20);
+    w.source = -1;
     return w;
 }
 
@@ -272,6 +280,7 @@ static int next_source_frame(Voice *v) {
         const WB w = v->wbc[0];
         if (!v->started_wb) {
             v->pos = w.start;
+            if (w.source >= 0) v->source = w.source;   /* (longshot: the wave buffer's route) */
             v->started_wb = 1;
             if (v->format == FMT_ADPCM) {
                 adpcm_seek(v, &w);
@@ -513,6 +522,88 @@ static void biquad_frame(float *samples, const float b[3], const float a[2], flo
     z[1] = z1;
 }
 
+/* ---- (longshot) the controller speaker: the frame's sounds of the routes sent there, mono ---- */
+static float speaker_frame[FRAME];
+static int speaker_on;   /* this frame: the pad plays (hos_pad_speaker_active when the frame began) */
+
+/* How loud a voice's channel reaches its destination: the largest of its volumes to the destination's buffers.
+   vol: the channel's row of volumes; n: the destination's buffers */
+static float speaker_gain(const float *vol, int n) {
+    float g = 0.0f;
+    for (int b = 0; b < n && b < MAX_BUF; b++) {
+        const float a = vol[b] < 0 ? -vol[b] : vol[b];
+        if (a > g) g = a;
+    }
+    return g;
+}
+
+/* A routed voice's frame for the pad. out: its channels after its own volume and filters. HOS_PAD_SPEAKER_ONLY: the pad
+   alone plays it, and it is left out of the game's mixes; HOS_PAD_SPEAKER_BOTH: the TV plays it too (held back by the
+   Controller sync below 0: tv_stage); HOS_PAD_SPEAKER_OFF: the game's mixes alone. */
+static void speaker_voice(const Voice *v, float out[][FRAME], const int *pad) {
+    if (!speaker_on) return;
+    for (int ch = 0; ch < v->channels && ch < MAX_CH; ch++) {
+        float g = 0.0f;
+        if (v->dest_kind == DEST_MIX && mixes[v->dest].used) {
+            g = speaker_gain(v->vol[ch], mixes[v->dest].buffers) * mixes[v->dest].volume;
+        } else if (v->dest_kind == DEST_SPLITTER && splitters[v->dest].used) {
+            const Splitter *s = &splitters[v->dest];
+            for (int d = 0; d < s->dests; d++) {
+                const int mi = s->dest_mix[d];
+                if (mi < 0 || !mixes[mi].used) continue;
+                const float a = speaker_gain(s->vol[d][ch], mixes[mi].buffers) * mixes[mi].volume;
+                if (a > g) g = a;
+            }
+        }
+        if (g == 0.0f) continue;
+        g /= (float)v->channels;   /* (a stereo sound's two sides are one sound: their mean, not their sum) */
+        for (int i = 0; i < FRAME; i++) if (pad[i] != HOS_PAD_SPEAKER_OFF) speaker_frame[i] += out[ch][i] * g;
+    }
+}
+
+/* ---- the Controller sync below 0: the TV's copy of the Controller + TV sounds held back ----
+   Each mix such a sound plays into gets a delay line a buffer: the frame's held sounds go into its stage, the stage
+   into the line, and the line's sound of tv_delay samples ago into the mix. Only those sounds wait. */
+#define TVD_LEN 8192   /* (samples a buffer holds back at most, a power of two: 170 ms) */
+typedef struct {
+    int buffers, at;
+    float (*line)[TVD_LEN];
+    float (*stage)[FRAME];
+} TvDelay;
+static TvDelay tvd[MAX_MIXES];
+static int tv_delay;   /* this frame: samples (0: nothing held back) */
+
+static float (*tv_stage(int mi))[FRAME] {   /* NULL: the mix's own buffers (no memory, no buffers) */
+    TvDelay *d = &tvd[mi];
+    const int n = mixes[mi].buffers < 0 ? 0 : mixes[mi].buffers > MAX_BUF ? MAX_BUF : mixes[mi].buffers;
+    if (d->line && d->buffers != n) free(d->line), free(d->stage), d->line = NULL, d->stage = NULL;
+    if (!d->line && n > 0) {
+        d->line = calloc((size_t)n, sizeof *d->line), d->stage = calloc((size_t)n, sizeof *d->stage);
+        if (!d->line || !d->stage) free(d->line), free(d->stage), d->line = NULL, d->stage = NULL;
+        d->buffers = n, d->at = 0;
+    }
+    return d->stage;
+}
+
+static void tv_delay_frame(void) {   /* after the voices: each line takes its stage and gives back its oldest */
+    for (int mi = 0; mi < MAX_MIXES; mi++) {
+        TvDelay *d = &tvd[mi];
+        if (!d->line) continue;
+        if (!mixes[mi].used || d->buffers > mixes[mi].buffers) {
+            free(d->line), free(d->stage), memset(d, 0, sizeof *d);
+            continue;
+        }
+        const int back = tv_delay > 0 ? tv_delay : 0;
+        for (int b = 0; b < d->buffers; b++) {
+            float *line = d->line[b];
+            for (int i = 0; i < FRAME; i++) line[(d->at + i) & (TVD_LEN - 1)] = d->stage[b][i];
+            for (int i = 0; i < FRAME; i++) mixes[mi].buf[b][i] += line[(d->at + i - back) & (TVD_LEN - 1)];
+            memset(d->stage[b], 0, sizeof d->stage[b]);
+        }
+        d->at = (d->at + FRAME) & (TVD_LEN - 1);
+    }
+}
+
 static void render_voice(Voice *v) {
     /* (a started voice without a destination still plays, as on the DSP: its buffers run out and are released) */
     if (v->state != PLAY_STARTED) return;
@@ -525,7 +616,9 @@ static void render_voice(Voice *v) {
     }
     const double step = (double)v->rate * (v->pitch > 0 ? v->pitch : 1.0) / RATE;
     float out[MAX_CH][FRAME];
+    int pad[FRAME];
     int any = 0;
+    int last_source = -1, pad_mode = HOS_PAD_SPEAKER_OFF, quiet = 100;
     /* volumes ramp from the last frame's to the new ones over the frame, as the console's DSP does (a jump clicks) */
     const float vol0 = v->ramp_volume, dvol = (v->volume - v->ramp_volume) / FRAME;
     for (int i = 0; i < FRAME; i++) {
@@ -536,9 +629,19 @@ static void render_voice(Voice *v) {
             if (!next_source_frame(v)) memset(v->cur, 0, sizeof v->cur);
             else any = 1;
         }
+        if (speaker_on && v->source != last_source) {
+            last_source = v->source;
+            pad_mode = last_source > AUDIO_SOURCE_NONE ? hos_pad_speaker_mode(last_source) : HOS_PAD_SPEAKER_OFF;
+            if (pad_mode != HOS_PAD_SPEAKER_OFF) {
+                const int r = hos_pad_speaker_route_rumble(last_source);
+                if (r < quiet) quiet = r;
+            }
+        }
+        pad[i] = pad_mode;
         const float t = (float)v->frac, gain = vol0 + dvol * (float)(i + 1);
         for (int ch = 0; ch < v->channels; ch++) out[ch][i] = (v->prev[ch] + (v->cur[ch] - v->prev[ch]) * t) * gain;
     }
+    if (quiet < 100) hos_pad_speaker_quiet_seen(quiet);
     v->ramp_volume = v->volume;
     (void)any;
     /* the biquad filters (transposed direct form II, as the DSP's) */
@@ -547,14 +650,19 @@ static void render_voice(Voice *v) {
         for (int ch = 0; ch < v->channels && ch < MAX_CH; ch++)
             biquad_frame(out[ch], v->bq_b[f], v->bq_a[f], v->bq_z[f][ch]);
     }
+    if (speaker_on) speaker_voice(v, out, pad);
     if (v->dest_kind == DEST_MIX && mixes[v->dest].used) {
         Mix *m = &mixes[v->dest];
+        float (*delayed)[FRAME] = tv_delay > 0 ? tv_stage(v->dest) : NULL;
         for (int ch = 0; ch < v->channels; ch++)
             for (int b = 0; b < m->buffers; b++) {
                 const float g0 = v->ramp_vol[ch][b], g1 = v->vol[ch][b];
                 if (g0 == 0.0f && g1 == 0.0f) continue;
                 const float dg = (g1 - g0) / FRAME;
-                for (int i = 0; i < FRAME; i++) m->buf[b][i] += out[ch][i] * (g0 + dg * (float)(i + 1));
+                if (!speaker_on) {
+                    for (int i = 0; i < FRAME; i++) m->buf[b][i] += out[ch][i] * (g0 + dg * (float)(i + 1));
+                } else for (int i = 0; i < FRAME; i++) if (pad[i] != HOS_PAD_SPEAKER_ONLY)
+                    (delayed && pad[i] == HOS_PAD_SPEAKER_BOTH ? delayed : m->buf)[b][i] += out[ch][i] * (g0 + dg * (float)(i + 1));
             }
     } else if (v->dest_kind == DEST_SPLITTER && splitters[v->dest].used) {
         Splitter *s = &splitters[v->dest];
@@ -562,6 +670,7 @@ static void render_voice(Voice *v) {
             const int mi = s->dest_mix[d];
             if (mi < 0 || !mixes[mi].used) continue;
             Mix *m = &mixes[mi];
+            float (*delayed)[FRAME] = tv_delay > 0 ? tv_stage(mi) : NULL;
             for (int f = 0; f < 2; f++)
                 if (v->split_bq_epoch[d][f] != s->bq_epoch[d][f]) {
                     memset(v->split_bq_z[d][f], 0, sizeof v->split_bq_z[d][f]);
@@ -580,7 +689,10 @@ static void render_voice(Voice *v) {
                     const float g0 = s->ramp[d][ch][b], g1 = s->vol[d][ch][b];
                     if (g0 == 0.0f && g1 == 0.0f) continue;
                     const float dg = (g1 - g0) / FRAME;
-                    for (int i = 0; i < FRAME; i++) m->buf[b][i] += samples[i] * (g0 + dg * (float)(i + 1));
+                    if (!speaker_on) {
+                        for (int i = 0; i < FRAME; i++) m->buf[b][i] += samples[i] * (g0 + dg * (float)(i + 1));
+                    } else for (int i = 0; i < FRAME; i++) if (pad[i] != HOS_PAD_SPEAKER_ONLY)
+                        (delayed && pad[i] == HOS_PAD_SPEAKER_BOTH ? delayed : m->buf)[b][i] += samples[i] * (g0 + dg * (float)(i + 1));
                 }
             }
         }
@@ -599,8 +711,17 @@ static void render_frame(int16_t *pcm, int channels) {   /* 240 frames of the de
             const int rows = mixes[m].buffers < 0 ? 0 : mixes[m].buffers > MAX_BUF ? MAX_BUF : mixes[m].buffers;
             memset(mixes[m].buf, 0, (size_t)rows * sizeof mixes[m].buf[0]);
         }
+    speaker_on = hos_pad_speaker_active();
+    if (speaker_on) memset(speaker_frame, 0, sizeof speaker_frame);
+    {
+        static int tvd_on = -1;
+        if (tvd_on < 0) { const char *e = getenv("HOS_PAD_SPEAKER_TV_DELAY"); tvd_on = !e || *e == 0 || atoi(e) != 0; }
+        tv_delay = tvd_on ? hos_pad_speaker_tv_delay() : 0;
+        if (tv_delay > TVD_LEN - FRAME) tv_delay = TVD_LEN - FRAME;
+    }
     for (int i = 0; i < MAX_VOICES; i++)
         if (voices[i].used) render_voice(&voices[i]);
+    tv_delay_frame();
     for (int i = 0; i < MAX_SPLITTERS; i++)   /* (the splitters' volume ramps: once a frame, whichever voices use them) */
         if (splitters[i].used)
             for (int d = 0; d < splitters[i].dests; d++)
@@ -1307,6 +1428,7 @@ static void apply(const Cmd *k) {   /* (with the lock held) */
             if (v->pending_wb > 0) v->pending_wb--;
             if (v->nwb < MAX_WB) {
                 v->wbc[v->nwb] = k->wb;
+                v->wbc[v->nwb].source = k->i0;   /* (longshot: the sound's route, from AppendWaveBuffer) */
                 v->wb[v->nwb++] = k->wbp;
             } else {
                 release_wb(v, k->wbp);
@@ -1447,6 +1569,12 @@ static float audio_volume_curve(int percent) {
 }
 /* The gain the menu asks for: Volume and Mute in background. With no menu (no renderer) the game plays at full
    volume. */
+/* (longshot) the same ramp on the controller speaker's mono frame */
+static void audio_apply_gain_mono(float *s, int frames, float from, float want) {
+    if (from == 1.0f && want == 1.0f) return;
+    for (int i = 0; i < frames; i++) s[i] *= from + (want - from) * (float)(i + 1) / (float)frames;
+}
+
 static float audio_player_gain(void) {
     int rx_option(int id, int otherwise);
     int volume = rx_option(HOS_OPT_VOLUME, 100);
@@ -1489,9 +1617,16 @@ static DWORD WINAPI renderer_main(void *p) {
         render_frame(pcm, out_channels);
         au_unlock();
         if (gain_frames-- <= 0) gain_want = audio_player_gain(), gain_frames = 20;   /* (the menu read every 100 ms) */
-        gain = audio_apply_gain(pcm, FRAME, out_channels, gain, gain_want);
-        int rx_option(int id, int otherwise);
-        audio_mono(pcm, FRAME, out_channels, rx_option(HOS_OPT_AUDIO_OUTPUT, 0) == 3);
+        {
+            const float gain_from = gain;
+            gain = audio_apply_gain(pcm, FRAME, out_channels, gain_from, gain_want);
+            if (speaker_on) {   /* (longshot) every frame, silence too: the pad's stream runs on */
+                audio_apply_gain_mono(speaker_frame, FRAME, gain_from, gain_want);
+                hos_pad_speaker_write(speaker_frame, FRAME);
+            }
+            int rx_option(int id, int otherwise);
+            audio_mono(pcm, FRAME, out_channels, rx_option(HOS_OPT_AUDIO_OUTPUT, 0) == 3);
+        }
         output_frame(pcm);
         elapsed_frames++;
         if (renderer_event) hos_system_event_signal(renderer_event);
@@ -1923,6 +2058,7 @@ HLE(_ZN2nn5audio17SetVoicePlayStateEPNS0_9VoiceTypeENS1_9PlayStateE) {
     au_unlock();
 }
 HLE(_ZN2nn5audio16AppendWaveBufferEPNS0_9VoiceTypeEPKNS0_10WaveBufferE) {
+    if (hos_pad_speaker_active()) hos_audio_source_load_async();
     au_lock();
     Voice *v = voice_of(ARG(0));
     int ok = 0;
@@ -1944,7 +2080,12 @@ HLE(_ZN2nn5audio16AppendWaveBufferEPNS0_9VoiceTypeEPKNS0_10WaveBufferE) {
                 }
             }
         }
-        const Cmd k = {.op = OP_VOICE_APPEND, .idx = (int)(v - voices), .wbp = ARG(1), .wb = read_wb(ARG(1))};
+        Cmd k = {.op = OP_VOICE_APPEND, .idx = (int)(v - voices), .wbp = ARG(1), .wb = read_wb(ARG(1))};
+        uint32_t crc = 0;
+        k.i0 = !hos_pad_speaker_active() ? -1 : !hos_audio_source_ready() ? AUDIO_SOURCE_NONE
+                 : hos_audio_source_of(k.wb.buffer, &crc);   /* (the sound's route, by the archive its samples lie in) */
+        if (k.i0 > AUDIO_SOURCE_NONE && hos_audio_source_trace())
+            hos_log("audio: voice %d plays %08x: route %d", (int)(v - voices), crc, k.i0);
         v->pending_wb++;
         submit(&k);
         ok = 1;

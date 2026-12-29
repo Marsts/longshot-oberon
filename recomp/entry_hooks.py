@@ -27,6 +27,7 @@ import os
 import re
 
 import a64_lift
+import source_files
 
 HOST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "host")
 # (the module whose definitions are hooked: the SDK's. A game module defining a symbol of the same name keeps its own)
@@ -40,11 +41,10 @@ _installed = False
 def hooks(host=HOST):
     """{symbol: the smallest size (x2) the hook is called for, 0 for any} of the hooks host/*.c defines"""
     out = {}
-    for f in sorted(os.listdir(host)):
-        if f.endswith(".c"):
-            with open(os.path.join(host, f), encoding="utf-8", errors="replace") as fh:
-                for plain, sym, least in HOOK_RE.findall(fh.read()):
-                    out[plain or sym] = int(least) if sym else 0
+    for f in source_files.names(host, ".c"):   # (SF1: this version's alone)
+        with open(os.path.join(host, f), encoding="utf-8", errors="replace") as fh:
+            for plain, sym, least in HOOK_RE.findall(fh.read()):
+                out[plain or sym] = int(least) if sym else 0
     return out
 
 

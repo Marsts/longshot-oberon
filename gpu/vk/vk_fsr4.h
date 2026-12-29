@@ -3,7 +3,10 @@
 // the camera jitter into the game: recomp/game_jitter.py). AMD's signed amd_fidelityfx_loader_vk.dll and
 // amd_fidelityfx_upscaler_vk.dll are loaded from the user's PC at run time; none ship with Longshot. Linux: a Vulkan FSR 4
 // library (such as fsr4-vk's amd_fidelityfx_upscaler_vk.so) in their place.
+// The console's is its own, FSR 4.1.2 Lite built in (vk_fsr4_ps5.cpp, F4L1), behind the same functions.
 #pragma once
+
+#include <cstdint>
 
 namespace mkwvk {
 
@@ -24,5 +27,10 @@ void fsr4_close();
 bool fsr4_wants_descriptor_buffer();
 /// FSR 4 as the temporal upscaler's engine (FSR 4 and its native AA on the Upscaler row); nullptr in a build without it
 const TemporalEngine* fsr4_engine();
+#ifdef __PROSPERO__
+/// (F4L1) Its pipelines for this output size are there and it has not been turned away for want of memory a moment ago. The first call for a size has
+/// them made on a worker: until then the chain draws with FSR 3.1 (temporal_mode)
+bool fsr4_ready(uint32_t out_w, uint32_t out_h);
+#endif
 
 }  // namespace mkwvk

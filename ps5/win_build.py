@@ -20,7 +20,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TITLE_ID = "PPSA93339"
-VERSION = "4.5.0"
+VERSION = "4.6.0"
 EXEFS_SHA256 = {
     "main": "2591fb99008d0814f8056c3f36b36790048ed857ff0ae2bb3a4c1e37b960a4de",
     "main.npdm": "94c154d83cbaca00d092958cc2b3a0494d7308fe49de8cb33ece7e9e67303ea7",
@@ -416,6 +416,10 @@ def main():
     if os.path.isfile(os.path.join(assets, "loading_icon.bin")):   # (LOADICON2)
         shutil.copyfile(os.path.join(assets, "loading_icon.bin"), os.path.join(title, "loading_icon.bin"))
     shutil.copytree(os.path.join(ROOT, "title", "mods"), os.path.join(title, "mods"))
+    for off in sorted(os.listdir(os.path.join(title, "mods"))):   # (SF1, #63: as build.sh: a mod an older version left on and this one ships off)
+        if off.startswith("_") and os.path.isdir(os.path.join(title, "mods", off[1:])) and off[1:]:
+            rmtree(os.path.join(title, "mods", off[1:]))
+            note("mods: %s left out: an older version's, this one ships it off (%s)" % (off[1:], off))
     rmtree(os.path.join(title, "fonts"))   # (CJK1: Noto Sans CJK for the menu in Japanese, Korean and Chinese; OFL)
     if os.path.isdir(os.path.join(ROOT, "title", "fonts")):
         shutil.copytree(os.path.join(ROOT, "title", "fonts"), os.path.join(title, "fonts"))

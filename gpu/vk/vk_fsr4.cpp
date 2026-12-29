@@ -10,6 +10,7 @@
 // the game folder: amd_fidelityfx_loader_vk.dll, with amd_fidelityfx_upscaler_vk.dll beside it (Linux: a Vulkan FSR 4
 // library, amd_fidelityfx_upscaler_vk.so). Of the upscalers it lists for this GPU the newest FSR 4 is taken, never an older
 // one in its place. RX_VK_FSR4=0: FSR 4 out for this run.
+#ifndef __PROSPERO__   // (F4L1: the console's own, vk_fsr4_ps5.cpp)
 #include "vk_fsr4.h"
 
 #include <atomic>
@@ -1244,3 +1245,4 @@ bool fsr4_wants_descriptor_buffer() { return false; }
 #endif
 
 }  // namespace mkwvk
+#endif   // (__PROSPERO__)

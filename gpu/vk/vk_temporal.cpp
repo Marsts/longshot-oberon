@@ -123,6 +123,7 @@ namespace {
 int env_dlss() { static const int v = env_switch("RX_VK_DLSS"); return v; }   // (read at the first ask, as the others)
 int env_fsr4() { static const int v = env_switch("RX_VK_FSR4"); return v; }
 int env_xess() { static const int v = xess_rules::env_mode(getenv("RX_VK_XESS")); return v; }
+std::atomic<uint64_t> out_size_seen{0};   // (F4L1: the gameplay upscale's output as last seen, width << 32 | height, 0 before the first: note_output)
 }  // namespace
 
 bool temporal_env_chosen() {
@@ -147,6 +148,14 @@ int temporal_mode() {
     // concerned. Nor anything while it upscales: one upscaler at a time, and one camera jitter)
     if (!ur::is_dlss(v) && !ur::is_fsr4(v) && !ur::is_xess(v)) return ur::GAME;
     if (fsr3_wanted()) return ur::GAME;
+#ifdef __PROSPERO__
+    // (2026-12-28, F4L1) FSR 4 until its pipelines are there, while there is no room for its images, or where it cannot run at all: FSR 3.1 draws in
+    // its place (the game's own network cannot on this GPU: what would stand in is the plain stretch)
+    if (ur::is_fsr4(v)) {
+        const uint64_t out = out_size_seen.load(std::memory_order_relaxed);
+        if (fsr4_why() != FSR_OK || !fsr4_ready((uint32_t)(out >> 32), (uint32_t)out)) return fsr3_on_chain() && fsr3::supported() ? ur::FSR3 : ur::GAME;
+    }
+#endif
     if (ur::is_dlss(v) && dlss_why() != DLSS_OK) return ur::GAME;
     if (ur::is_fsr4(v) && fsr4_why() != FSR_OK) return ur::GAME;
     if (ur::is_xess(v) && xess_why() != XESS_OK) return ur::GAME;
@@ -221,6 +230,10 @@ struct State {
     VkPipelineLayout out_sharp_layout = VK_NULL_HANDLE;
     VkPipeline out_sharp = VK_NULL_HANDLE;
     bool out_sharp_tried = false;
+    VkDescriptorSetLayout out_sharp_hdr_set = VK_NULL_HANDLE;   // (F4L1: the same for an engine whose picture is linear light, FSR 4)
+    VkPipelineLayout out_sharp_hdr_layout = VK_NULL_HANDLE;
+    VkPipeline out_sharp_hdr = VK_NULL_HANDLE;
+    bool out_sharp_hdr_tried = false;
     // (2026-12-03, MB1) motion blur: its pipeline (tried once), its picture (the engine's size, RGBA16F) and when it was used
     VkDescriptorSetLayout mblur_set = VK_NULL_HANDLE;
     VkPipelineLayout mblur_layout = VK_NULL_HANDLE;
@@ -450,6 +463,7 @@ void note_output(const Texture* out, uint32_t level) {
     State& s = st();
     s.out_w.store(std::max(1u, out->width >> level), std::memory_order_relaxed);
     s.out_h.store(std::max(1u, out->height >> level), std::memory_order_relaxed);
+    out_size_seen.store((uint64_t)std::max(1u, out->width >> level) << 32 | std::max(1u, out->height >> level), std::memory_order_relaxed);
 }
 
 /// The chain's slot of an Upscaler value's engine (DLSS and DLAA: DLSS's, 0; FSR 4 and its native AA: FSR 4's, 1; FSR 3.1, 2;
@@ -646,9 +660,18 @@ int up_sharpen_pct() {
     return env_v >= 0 ? env_v : std::clamp(opts.sharpness, 0, 100);
 }
 std::atomic<uint64_t> up_sharpened_at{0};   // (texture_frame_no + 1 of the last frame sharpened here; 0: none yet)
-bool make_sharp_pipeline() {
+bool make_sharp_pipeline(bool hdr) {
 #ifdef HAVE_UP_SHARPEN
     State& s = st();
+    if (hdr) {   // (F4L1: kRoot, its constant 1)
+        if (s.out_sharp_hdr || s.out_sharp_hdr_tried) return s.out_sharp_hdr != VK_NULL_HANDLE;
+        s.out_sharp_hdr_tried = true;
+        static const VkBool32 on = VK_TRUE;
+        static const VkSpecializationMapEntry entry{1, 0, sizeof on};
+        const VkSpecializationInfo spec{1, &entry, sizeof on, &on};
+        const VkDescriptorType kinds[2] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+        return make_pipeline(BUILTIN_SPV_ARGS(UP_SHARPEN_COMP_SPV), kinds, 2, 16, s.out_sharp_hdr_set, s.out_sharp_hdr_layout, s.out_sharp_hdr, &spec);
+    }
     if (s.out_sharp) return true;
     if (s.out_sharp_tried) return false;
     s.out_sharp_tried = true;
@@ -2150,8 +2173,9 @@ bool temporal_scene_size(uint32_t width, uint32_t height) {
 MkwVkJitter temporal_jitter_sample() {
     static const bool off = env_switch("RX_VK_DLSS_JITTER") == 0;
     static const bool fsr3_off = env_switch("RX_VK_FSR_JITTER") == 0;   // (longshot: FSR 3.1's own switch, on the chain too)
+    static const bool fsr4_off = env_switch("RX_VK_FSR4_JITTER") == 0;   // (F4L1: FSR 4's own: it finds detail finer than a pixel by the jitter)
     const int mode = temporal_mode();
-    if (off || (mode == ur::FSR3 && fsr3_off)) return {};
+    if (off || (mode == ur::FSR3 && fsr3_off) || (ur::is_fsr4(mode) && fsr4_off)) return {};
     return temporal_scene_sample();
 }
 
@@ -3131,12 +3155,13 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
         static const float gain = getenv("RX_VK_UP_SHARPEN_GAIN") ? (float)atof(getenv("RX_VK_UP_SHARPEN_GAIN")) : 2.0f;
         static const float over = getenv("RX_VK_UP_SHARPEN_OVER") ? (float)atof(getenv("RX_VK_UP_SHARPEN_OVER")) : 0.5f;
         const int pct = up_sharpen_pct();
-        if (!rgba && !hdr && pct > 0 && make_sharp_pipeline()) {
+        if (!rgba && pct > 0 && make_sharp_pipeline(hdr)) {   // (F4L1: a linear picture too, by its square root)
             const struct { int32_t size[2]; float sharp, over; } spc{{(int32_t)ow, (int32_t)oh}, pct / 100.0f * gain,
                                                                        pct / 100.0f * over};
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.out_sharp);
-            vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.out_sharp_layout, 0, 2, w);
-            vkCmdPushConstants(cmd, s.out_sharp_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof spc, &spc);
+            const VkPipelineLayout sharp_layout = hdr ? s.out_sharp_hdr_layout : s.out_sharp_layout;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdr ? s.out_sharp_hdr : s.out_sharp);
+            vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sharp_layout, 0, 2, w);
+            vkCmdPushConstants(cmd, sharp_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof spc, &spc);
             up_sharpened_at.store(texture_frame_no() + 1, std::memory_order_relaxed);
         } else {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, out_pipe);

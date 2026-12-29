@@ -77,6 +77,10 @@ enum { HOS_OPT_TRANSITION_AUTOSAVE = 59 };
    as the right stick) read it by its number, as they read 8. The existing option callback: no new member. 59 is the
    transition autosave's and 60 stays the item wheel's.) */
 enum { HOS_OPT_MOUSE_INVERT_X = 61 };
+/* (2026-12-28, SPK1) The Audio tab's Controller speaker (0 off, 1 the controller, 2 the controller and the TV) and its volume in percent: host/pad_speaker.c */
+enum { HOS_OPT_PAD_SPEAKER = 62, HOS_OPT_PAD_SPEAKER_VOLUME };
+/* (2026-12-28, HAP1) The Controls tab's HD rumble, Light bar and Trigger feel (0 off, 1 on): host/ps5/pad_feel.c */
+enum { HOS_OPT_PAD_HD_RUMBLE = 64, HOS_OPT_PAD_LIGHT, HOS_OPT_PAD_TRIGGERS };
 
 /* (longshot) the controls' names (host/nn_hid.c, host/pad_sdl.c, the pad_ and key_ lines of longshot_options.ini):
    the Switch's buttons in nn::hid's bit order, and a gamepad's inputs by position (the bottom face button first:

@@ -45,6 +45,8 @@ static_assert(mkwvk::kQueueGraphics == VK_QUEUE_GRAPHICS_BIT && mkwvk::kQueueCom
 #ifdef __PROSPERO__
 #include <sys/stat.h>
 extern "C" void hos_ps5_exit(int code);                // (host/ps5/win32_ps5.c: the title leaves through the shell)
+extern "C" int hos_ps5_hdr_ask(void);                  // (host/ps5/hdr_ps5.c: HDR10 framebuffers asked for: 0, or why not)
+extern "C" int hos_ps5_hdr_took(void);                 // (and whether the console took them)
 extern "C" void (*hos_ps5_before_exit)(void);          // (host/ps5/win32_ps5.c: the memory guard calls it before it does)
 #endif
 
@@ -855,7 +857,14 @@ bool invalidate_lost_surface(VkResult result) {
 namespace {
 bool open_window_surface(bool log_failure);
 void window_size(uint32_t* width, uint32_t* height);
+#ifdef __PROSPERO__
+int hdr_run = -1;                // (HDR1: 1 this run's framebuffers are HDR10's, 0 SDR's; -1: no swapchain yet)
+std::atomic<int> hdr_why{0};     // (why the picture is SDR with HDR on: hos_ps5_hdr_ask's answer, 4 the console refused the buffers)
+#endif
 }
+#ifdef __PROSPERO__
+int hdr_sdr_why() { return hdr_why.load(std::memory_order_relaxed); }
+#endif
 
 bool create_swapchain(uint32_t width, uint32_t height) {
     present_thread_drain();   // (no present of the old swapchain still being made on the presenter thread)
@@ -922,6 +931,20 @@ bool create_swapchain(uint32_t width, uint32_t height) {
     // (longshot) the Insert menu's HDR: a 10-bit HDR10 surface when the display lists one (Windows: "Use HDR" on in its display
     // settings), the picture then written by framegen_hdr. Otherwise the SDR one above, said once
     dev.hdr = false;
+#ifdef __PROSPERO__
+    // (2026-12-28, HDR1) The console's: settled with the first swapchain, for the run. The driver lists its 8-bit formats alone, and makes the images of
+    // the ten-bit one all the same; host/ps5/hdr_ps5.c registers the buffers under them as HDR10's
+    if (hdr_run < 0) {
+        const int why = opts.hdr ? hos_ps5_hdr_ask() : 0;
+        hdr_run = opts.hdr && !why;
+        hdr_why.store(why, std::memory_order_relaxed);
+    }
+    if (hdr_run) {
+        fmt = {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT}, dev.hdr = true;
+        logf("vk: HDR: %s, paper white %d nits, peak %d nits", opts.hdr == 2 ? "the game's own (Native)" : "the picture expanded", opts.hdr_white,
+             opts.hdr_peak);
+    }
+#else
     if (opts.hdr) {
         for (const auto& f : formats)
             if ((f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) &&
@@ -938,6 +961,7 @@ bool create_swapchain(uint32_t width, uint32_t height) {
                      dev.swapchain_colorspace ? " (is HDR on in the display settings?)" : " (no VK_EXT_swapchain_colorspace)");
         }
     }
+#endif
     // mailbox when the driver has it (latest frame, no tear). The game paces itself (nn_vi.c).
     n = 0;
     result = vkGetPhysicalDeviceSurfacePresentModesKHR(dev.physical, dev.surface, &n, nullptr);
@@ -1049,8 +1073,18 @@ bool create_swapchain(uint32_t width, uint32_t height) {
     if (result != VK_SUCCESS) {
         logf("vk: vkCreateSwapchainKHR failed (VkResult %d, extent %ux%u, format %d, usage %#x, mode %d, images %u)",
              (int)result, width, height, (int)fmt.format, ci.imageUsage, (int)mode, ci.minImageCount);
+#ifdef __PROSPERO__
+        if (dev.hdr) return hdr_run = 0, hdr_why.store(4, std::memory_order_relaxed), create_swapchain(width, height);   // (HDR1: SDR, not a black screen)
+#endif
         return false;
     }
+#ifdef __PROSPERO__
+    if (dev.hdr && !hos_ps5_hdr_took()) {   // (HDR1: the console refused HDR10's buffers and has them as SDR ones: images of that format, then)
+        vkDestroySwapchainKHR(dev.device, sc, nullptr);
+        hdr_run = 0, hdr_why.store(4, std::memory_order_relaxed);
+        return create_swapchain(width, height);
+    }
+#endif
     if (vkGetSwapchainImagesKHR(dev.device, sc, &n, nullptr) != VK_SUCCESS || !n) {
         vkDestroySwapchainKHR(dev.device, sc, nullptr);
         return false;
@@ -1497,6 +1531,7 @@ bool started_up() {
         Sleep(1500);
         std::_Exit(5);
     }
+    fsr4_probe();
 #endif
     driver_cache_log("at the start");
     if (prepare_only()) {

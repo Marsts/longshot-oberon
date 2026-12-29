@@ -202,7 +202,10 @@ void merge(std::vector<unsigned char> bytes, const char* name) {
 }
 // (2026-12-13, CJK1) a CJK language's name shown by a language row in a menu of another script (日本語 in English): its font
 // merged in before the next frame, as the menu in that language would (one frame of boxes, then the name). Latin names need none
-std::atomic<const char*> script_wanted{nullptr};
+// (CJK2: all those asked for since the last frame, a bit each. One place for the last asked for alone lost the others: the rows ask for every name to find
+// their width, so the last in the list, Traditional Chinese, was the only one ever merged in, and 한국어 and 简体中文 showed boxes)
+constexpr const char* kNameScripts[] = {"ja", "ko", "zh-Hans", "zh-Hant"};
+std::atomic<uint32_t> script_wanted{0};
 void script_fonts(const char* lang) {
     static std::vector<std::string> done;
     const char* key = lang;
@@ -518,7 +521,7 @@ bool begin(uint32_t w, uint32_t h) {
     io.DeltaTime = last && now > last ? std::min((float)((now - last) / 1e9), 0.25f) : 1.0f / 60.0f;
     last = now;
     script_fonts(i18n::lang_code());   // (the menu's language's letters: merged in once, before the frame)
-    if (const char* want = script_wanted.exchange(nullptr)) script_fonts(want);   // (a language row's name: want_script)
+    for (uint32_t want = script_wanted.exchange(0); want; want &= want - 1) script_fonts(kNameScripts[__builtin_ctz(want)]);   // (the language rows' names: want_script)
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
     bake_some();
@@ -527,11 +530,8 @@ bool begin(uint32_t w, uint32_t h) {
 const Fonts& fonts() { return fonts_; }
 void want_script(const char* code) {
     if (!code) return;
-    for (const char* cjk : {"ja", "ko", "zh-Hans", "zh-Hant"})
-        if (!strcmp(code, cjk)) {
-            script_wanted.store(cjk);
-            return;
-        }
+    for (uint32_t i = 0; i < std::size(kNameScripts); i++)
+        if (!strcmp(code, kNameScripts[i])) script_wanted.fetch_or(1u << i);
 }
 void prebake(const float* px, int n) {
     if (!ready) return;

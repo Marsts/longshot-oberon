@@ -26,10 +26,11 @@
 namespace spirv_lean {
 
 enum Pass : uint32_t { kPointers = 1, kOwnBuffer = 2, kSigns = 4, kPerspective = 8, kAll = 15 };
-constexpr uint32_t kVersion = 1;           // (counted up with every change of what comes out: the pipelines kept on the disk are made for it)
+constexpr uint32_t kVersion = 2;           // (counted up with every change of what comes out: the pipelines kept on the disk are made for it. 2: TW1)
+constexpr uint32_t kKept = 1;              // (LK1: the version before, whose kept pipelines still stand but for the programs vk_progcache.cpp spirv_lean_changed names)
 constexpr uint32_t kPushOffset = 48;       // (emit_spirv.h GUEST_PAGES_PUSH_OFFSET)
 constexpr uint32_t kPushRecords = 72;      // (its MESH_FALLBACK_RECORDS_PUSH_OFFSET)
-constexpr uint32_t kLow = 4, kHigh = 0x7f; // (page_table_census.h kPageWindows, in steps of 4 GB: two from kLow, one at kHigh)
+constexpr uint32_t kLow = 4, kHigh = 0xf;  // (page_table_census.h kPageWindows, in steps of 4 GB: two from kLow, one at kHigh. TW1: 0x7f was the PC's)
 constexpr uint32_t kMiss = 3u << 20;       // (its kPageTableEntries: the entry after the last window's)
 
 struct Info {
@@ -273,7 +274,7 @@ inline void pointer_load(const Module& m, Writer& o, const Fn& f) {
     o.put(o.body, kParameter, {m.t_u64, f.param});
     o.put(o.body, kLabel, {o.bound++});
     const uint32_t v = I(kBitcast, v2, {f.param}), lo = I(kExtract, u, {v, 0}), hi = I(kExtract, u, {v, 1});
-    // (the table's windows, 4 GB a step: 16 and 20 GB, and 508 GB: page_table_census.h kPageWindows)
+    // (the table's windows, 4 GB a step: 16 and 20 GB, and 60 GB: page_table_census.h kPageWindows)
     const uint32_t a = I(kISub, u, {hi, o.konst(kLow)}), high = I(kIEqual, b, {hi, o.konst(kHigh)});
     const uint32_t step = I(kSelect, u, {high, o.konst(2), a});
     const uint32_t low = I(kULessThan, b, {a, o.konst(2)}), in = I(kLogicalOr, b, {low, high});

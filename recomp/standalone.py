@@ -17,6 +17,7 @@ import subprocess
 import sys
 
 import kit
+import source_files
 import toolchain
 
 HOST = os.path.join(kit.HERE, "..", "host")
@@ -31,11 +32,10 @@ OS_NAMESPACES = {"audio", "hid", "oe", "prepo", "nfp", "time", "account", "vi", 
 def implemented(host=HOST):
     """C names of the HLE functions in host/*.c: `void imp_x(Ctx` definitions and `HLE(x)` macros"""
     names = set()
-    for f in os.listdir(host):
-        if f.endswith(".c"):
-            src = open(os.path.join(host, f), errors="replace").read()
-            names |= set(re.findall(r"^void (imp_\w+)\(Ctx", src, re.M))
-            names |= {"imp_" + n for n in re.findall(r"^HLE\((\w+)\)", src, re.M)}
+    for f in source_files.names(host, ".c"):   # (SF1: this version's alone)
+        src = open(os.path.join(host, f), errors="replace").read()
+        names |= set(re.findall(r"^void (imp_\w+)\(Ctx", src, re.M))
+        names |= {"imp_" + n for n in re.findall(r"^HLE\((\w+)\)", src, re.M)}
     return names
 
 

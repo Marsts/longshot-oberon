@@ -61,6 +61,8 @@
 #include "upscaler_rows.h"
 #include "linux_pressure.h"
 #include "pcache_stamp.h"
+#include "spirv_lean.h"        // (LK1: the version of the leaner shaders' rules)
+#include "page_table_census.h" // (TW1: the page table's windows)
 #include "vk_reactive.h"   // (the upscalers' reactive mask: the scene copied before its transparent draws)
 #include "vk_dump.h"
 #include "vk_gprof.h"
@@ -556,6 +558,74 @@ VkDescriptorPool make_pool() {
     VkDescriptorPool p = VK_NULL_HANDLE;
     return vkCreateDescriptorPool(dev.device, &ci, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
 }
+// (2026-12-28, DP2) Extra pools made ahead, by a worker. A heavy place needs 4 to 6 a recording, each of the 48 slots its own: walking into one made up to 300 of them,
+// some 36 a frame, on the render thread between its draws, each with its memory taken from the console and mapped (newyears.log: 2,171 in 22,000 presents, 0 to 314
+// kept, over and over). Taken from here they cost a push into a list; the worker makes more once a third is gone, and lets go of those no slot has used for a while,
+// which went all at once. Nothing kept while memory is short (desc_pool_short). RX_VK_DESC_POOL_SPARES=<n>: how many are kept ready (48 on the base PS5), 0: as before
+size_t spare_pools_most() {
+#ifdef __PROSPERO__
+    static const size_t v = getenv("RX_VK_DESC_POOL_SPARES") ? (size_t)std::clamp(atoi(getenv("RX_VK_DESC_POOL_SPARES")), 0, 256) : 48;
+#else   // (a pool there is 16 times as large)
+    static const size_t v = getenv("RX_VK_DESC_POOL_SPARES") ? (size_t)std::clamp(atoi(getenv("RX_VK_DESC_POOL_SPARES")), 0, 256) : 0;
+#endif
+    return v;
+}
+struct SparePools {
+    std::mutex mu;
+    std::vector<VkDescriptorPool> idle;   // (reset, in no recording)
+    bool asked = false;                   // (a worker is at it, or will be)
+};
+SparePools& spare_pools() {
+    static SparePools& s = *new SparePools;
+    return s;
+}
+std::atomic<uint64_t> pools_ahead{0};   // (taken from there)
+void spare_pools_fill() {   // (a worker's)
+    SparePools& s = spare_pools();
+    for (;;) {
+        {
+            std::lock_guard lk(s.mu);
+            if (s.idle.size() >= spare_pools_most() || desc_pool_short()) return void(s.asked = false);
+        }
+        const VkDescriptorPool p = make_pool();
+        std::lock_guard lk(s.mu);
+        if (!p) return void(s.asked = false);
+        s.idle.push_back(p);
+    }
+}
+VkDescriptorPool spare_pool_take() {
+    if (!spare_pools_most()) return VK_NULL_HANDLE;
+    SparePools& s = spare_pools();
+    VkDescriptorPool p = VK_NULL_HANDLE;
+    bool ask = false;
+    {
+        std::lock_guard lk(s.mu);
+        if (!s.idle.empty()) p = s.idle.back(), s.idle.pop_back(), pools_ahead.fetch_add(1, std::memory_order_relaxed);
+        if (!s.asked && s.idle.size() <= spare_pools_most() * 2 / 3 && !desc_pool_short()) s.asked = ask = true;
+    }
+    if (ask) jobs_push(spare_pools_fill, true, nullptr, []() noexcept { std::lock_guard lk(spare_pools().mu); spare_pools().asked = false; });
+    return p;
+}
+/// Pools a slot has not used for a while, the GPU long past them and reset since: kept ready for any slot, or let go (by a worker)
+void spare_pools_give(std::vector<VkDescriptorPool>&& pools) {
+    if (pools.empty()) return;
+    if (spare_pools_most()) {
+        SparePools& s = spare_pools();
+        const bool shorted = desc_pool_short();
+        std::lock_guard lk(s.mu);
+        while (!shorted && !pools.empty() && s.idle.size() < spare_pools_most()) s.idle.push_back(pools.back()), pools.pop_back();
+        if (shorted) pools.insert(pools.end(), s.idle.begin(), s.idle.end()), s.idle.clear();
+    }
+    const auto let_go = [](const std::vector<VkDescriptorPool>& v) {
+        for (const VkDescriptorPool p : v) vkDestroyDescriptorPool(dev.device, p, nullptr);
+    };
+    if (!spare_pools_most()) return let_go(pools);
+    if (pools.empty()) return;
+    jobs_push([v = std::move(pools), let_go] {
+        rec::OwnTail own;   // (nothing in the recorder's ring names them)
+        let_go(v);
+    });
+}
 
 constexpr VkBufferUsageFlags kStreamUse = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
@@ -862,11 +932,11 @@ struct Head {
 };
 struct Rec {   // (the record's head in the pack, before its data; an index entry is the same with the data's place)
     uint64_t key, size;
-    uint32_t notes, pad;
+    uint32_t notes, lean;   // (LK1: lean, the version of the leaner shaders' rules the part is known to be good for; 0: from before it was kept)
 };
 struct Entry {
     uint64_t at = 0, size = 0;
-    uint32_t notes = 0;
+    uint32_t notes = 0, lean = 0;
 };
 std::mutex mu;   // (the index, the held records and the files)
 std::unordered_map<uint64_t, Entry> index;
@@ -921,7 +991,7 @@ void index_write_locked() {
     const Head h = head_now();
     o.insert(o.end(), (const uint8_t*)&h, (const uint8_t*)&h + sizeof h);
     for (const auto& [key, e] : index) {
-        const Rec r{key, e.size, e.notes, 0};
+        const Rec r{key, e.size, e.notes, e.lean};
         o.insert(o.end(), (const uint8_t*)&r, (const uint8_t*)&r + sizeof r);
         o.insert(o.end(), (const uint8_t*)&e.at, (const uint8_t*)&e.at + 8);
     }
@@ -943,11 +1013,15 @@ bool open() {
     bool good = false;
     if (FILE* f = fopen(idx_path().c_str(), "rb")) {
         Head h{};
-        if (fread(&h, sizeof h, 1, f) == 1 && !memcmp(&h, &now, sizeof h)) {
+        const bool read = fread(&h, sizeof h, 1, f) == 1;
+        // (2026-12-28, LK1: and the version's before. A part is looked up by its pipelines' code, so most of its parts are this version's as they are: the
+        // warm pass looks at each program once and makes only the changed ones again, not all 24,000, which took 24 minutes)
+        if (read && h.stamp == pipe_files_stamp_kept()) h.stamp = now.stamp;
+        if (read && !memcmp(&h, &now, sizeof h)) {
             good = true;
             Rec r;
             uint64_t at = 0;
-            while (fread(&r, sizeof r, 1, f) == 1 && fread(&at, 8, 1, f) == 1) index[r.key] = Entry{at, r.size, r.notes};
+            while (fread(&r, sizeof r, 1, f) == 1 && fread(&at, 8, 1, f) == 1) index[r.key] = Entry{at, r.size, r.notes, r.lean};
         }
         fclose(f);
     }
@@ -983,6 +1057,17 @@ uint32_t notes_of(uint64_t key) {
     const auto it = index.find(key);
     return it == index.end() ? 0 : it->second.notes;
 }
+/// (LK1) Whether a program's part is from before this version of the leaner shaders' rules and was not looked at since; and, once it was, that it stands
+bool unsure(uint64_t key) {
+    if (!spirv_lean_passes()) return false;
+    std::lock_guard lk(mu);
+    const auto it = index.find(key);
+    return it != index.end() && it->second.lean < spirv_lean::kVersion;
+}
+void stands(uint64_t key) {
+    std::lock_guard lk(mu);
+    if (const auto it = index.find(key); it != index.end()) it->second.lean = spirv_lean::kVersion;
+}
 bool read(uint64_t key, std::vector<uint8_t>& data) {
     Entry e;
     {
@@ -1017,12 +1102,12 @@ void add(uint64_t key, VkPipelineCache cache, uint32_t notes) {
     data.resize(n);
     std::lock_guard lk(mu);
     if (!out) return;
-    const Rec r{key, (uint64_t)n, notes, 0};
+    const Rec r{key, (uint64_t)n, notes, spirv_lean::kVersion};
     held.insert(held.end(), (const uint8_t*)&r, (const uint8_t*)&r + sizeof r);
     const uint64_t at = (uint64_t)end + sizeof r;
     held.insert(held.end(), data.begin(), data.end());
     end += (int64_t)(sizeof r + n);
-    index[key] = Entry{at, (uint64_t)n, notes};
+    index[key] = Entry{at, (uint64_t)n, notes, spirv_lean::kVersion};
     if (held.size() >= (8u << 20)) flush_locked();
 }
 void save() {
@@ -1444,7 +1529,7 @@ bool pcache_drop_stale() {
         static const bool by_stamp = [] { const char* e = getenv("RX_VK_PCACHE_STAMP"); return !e || !env_value_off(e); }();
         if (pcache_load_off() || !by_stamp) return false;
         const std::string dir = pipe_files_path("");   // (where pcache_init keeps them: the game folder's cache/, vk_paths.h)
-        const pcache_stamp::Dropped gone = pcache_stamp::check(dir, pipe_files_stamp());
+        const pcache_stamp::Dropped gone = pcache_stamp::check(dir, pipe_files_stamp(), pipe_files_stamp_kept());   // (LK1)
         if (gone.files)
             logf("vk: pipeline cache: %zu files made for another translator dropped (%llu MB); it starts empty", gone.files,
                  (unsigned long long)(gone.bytes >> 20));
@@ -6151,7 +6236,30 @@ struct {
     int64_t stages = 0, leads = 0;
     int told = 0;
 } pointer_watch_st;
+/// (2026-12-28, TW1) A stage with loads through pointers and a storage buffer the page table's windows do not reach: the loads of the leaner shaders read 0 from
+/// it, where the buffers were tested before. None is known since the second window is where the console's regions are; a virtual pool's (past 1 TB) would be one.
+/// Looked for in one frame of 64 until 24 were told, for the log alone
+void pointer_reach_watch(const NvnState& s, const Program& p) {
+    static std::atomic<int> told{0};
+    if ((texture_frame_no() & 63) || told.load(std::memory_order_relaxed) >= 24) return;
+    for (const Stage& st : p.stages) {
+        if (!st.info.uses_global_memory || st.nvn_stage < 0) continue;
+        for (const auto& d : st.info.storage_buffers_descriptors) {
+            if (d.count != 1 || (d.cbuf_index == 0 && d.cbuf_offset == 0xff0)) continue;
+            const uint64_t addr = bank_word(s, st, d.cbuf_index, d.cbuf_offset) | (uint64_t)bank_word(s, st, d.cbuf_index, d.cbuf_offset + 4) << 32;
+            const uint64_t size = bank_word(s, st, d.cbuf_index, d.cbuf_offset + 8);
+            if (!addr || !size || !host->gpu_guest(addr) || !page_table_outside(addr, addr + size)) continue;
+            static std::mutex mu;
+            static std::unordered_set<uint64_t> seen;
+            std::lock_guard lk(mu);
+            if (seen.size() < 24 && seen.insert(p.key ^ (uint64_t)st.nvn_stage << 60 ^ (uint64_t)d.cbuf_offset << 40).second)
+                told++, logf("vk: a storage buffer beside pointer loads is outside the page table's windows: program %016llx stage %d c%u+%#x at %#llx size %#llx (TW1)",
+                             (unsigned long long)p.key, st.nvn_stage, (unsigned)d.cbuf_index, (unsigned)d.cbuf_offset, (unsigned long long)addr, (unsigned long long)size);
+        }
+    }
+}
 void pointer_watch(const NvnState& s, const Program& p) {
+    if (spirv_lean_passes() & 1) pointer_reach_watch(s, p);
     auto& w = pointer_watch_st;
     if (w.seen == g_co_learned_binds) return;
     w.seen = g_co_learned_binds;
@@ -7121,7 +7229,8 @@ bool bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint bp, const Program
         if (vkAllocateDescriptorSets(dev.device, &ai, &set) != VK_SUCCESS) set = VK_NULL_HANDLE;
     }
     if (!set) {
-        const VkDescriptorPool pool = make_pool();
+        VkDescriptorPool pool = keep ? spare_pool_take() : VK_NULL_HANDLE;   // (DP2)
+        if (!pool) pool = make_pool();
         if (!pool) return false;
         ai.descriptorPool = pool;
         if (vkAllocateDescriptorSets(dev.device, &ai, &set) != VK_SUCCESS) {
@@ -9087,12 +9196,12 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
                 for (size_t i = 0; i < r.extra_used; i++) vkResetDescriptorPool(dev.device, r.extra[i], 0);
                 if (r.extra_used) r.extra_idle = 0;
                 else if (!r.extra.empty() && (++r.extra_idle >= kExtraIdle || desc_pool_short())) {
-                    for (VkDescriptorPool p : r.extra) vkDestroyDescriptorPool(dev.device, p, nullptr);
-                    r.extra.clear(), r.extra_idle = 0;
+                    spare_pools_give(std::exchange(r.extra, {}));   // (DP2)
+                    r.extra_idle = 0;
                 }
                 // (base PS5: under the reserve the pools the last recording did not reach go at once, the used ones stay)
                 if (!r.extra.empty() && desc_pool_short() && r.extra_used < r.extra.size()) {
-                    for (size_t i = r.extra_used; i < r.extra.size(); i++) vkDestroyDescriptorPool(dev.device, r.extra[i], nullptr);
+                    spare_pools_give(std::vector<VkDescriptorPool>(r.extra.begin() + (ptrdiff_t)r.extra_used, r.extra.end()));
                     r.extra.resize(r.extra_used);
                 }
                 r.extra_used = 0;
@@ -9136,13 +9245,13 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
         size_t kept = 0;
         for (const RecordingRes& q : res) kept += q.extra.size();
         logf("vk: the recording streams: %zu of %llu MB, the most one held %llu KB; %llu made on demand (%llu MB kept now); "
-             "c1 stages: at most %zu a recording; %llu descriptor pools made when a recording's own ran out, %llu kept ones taken "
+             "c1 stages: at most %zu a recording; %llu descriptor pools added when a recording's own ran out (%llu of them made ahead, DP2), %llu kept ones taken "
              "again, %zu kept now (RX_VK_DESC_POOL_KEEP); a recording's pools took at most %u sets (ub %u, sb %u, cis %u, si %u, "
              "utb %u, stb %u)", res.size(),
              (unsigned long long)(stream_initial_bytes() >> 20), (unsigned long long)(stream_peak.load(std::memory_order_relaxed) >> 10),
              (unsigned long long)stream_grown.load(), (unsigned long long)(stream_extra.load() >> 20),
              c1_peak.load(std::memory_order_relaxed), (unsigned long long)pools_extra.load(std::memory_order_relaxed),
-             (unsigned long long)pools_reused.load(std::memory_order_relaxed), kept, sets_peak.load(), descs_peak[0].load(),
+             (unsigned long long)pools_ahead.load(std::memory_order_relaxed), (unsigned long long)pools_reused.load(std::memory_order_relaxed), kept, sets_peak.load(), descs_peak[0].load(),
              descs_peak[1].load(), descs_peak[2].load(), descs_peak[3].load(), descs_peak[4].load(), descs_peak[5].load());
     }
     r.used = 0, r.before = 0;
@@ -16850,7 +16959,7 @@ void precompile_warm(void (*progress)(size_t done, size_t total)) {
     const std::vector<uint64_t> computes = program_cache_compute_keys();
     const size_t all_n = total + computes.size();
     std::atomic<size_t> done{0}, built{0}, failed{0}, no_program{0};
-    std::atomic<size_t> packed_kept{0}, packed_made{0};   // (PK1)
+    std::atomic<size_t> packed_kept{0}, packed_made{0}, packed_changed{0};   // (PK1; LK1)
     const std::string notes_path = pipe_notes_path();
     auto log_at = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     const unsigned threads = std::min(usable_cpus(), 16u);
@@ -16864,14 +16973,20 @@ void precompile_warm(void (*progress)(size_t done, size_t total)) {
         // made in a cache of its own, started from its old part where there is one, so that only new notes compile)
         VkPipelineCache own = VK_NULL_HANDLE;
         if (pack::on()) {
-            if (pack::notes_of(progs[i]) >= list.size()) {
+            bool changed = false;   // (LK1: a part of the version before, whose code the rules make another way now: made again from nothing)
+            if (pack::unsure(progs[i])) {
+                program_cache_borrow(progs[i], [&](Program& p) { changed = changed || spirv_lean_changed(p); });
+                if (changed) packed_changed++;
+                else pack::stands(progs[i]);
+            }
+            if (!changed && pack::notes_of(progs[i]) >= list.size()) {
                 packed_kept++;
                 done += list.size();
                 return;
             }
             static thread_local std::vector<uint8_t> old;
             VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-            if (pack::read(progs[i], old)) pci.initialDataSize = old.size(), pci.pInitialData = old.data();
+            if (!changed && pack::read(progs[i], old)) pci.initialDataSize = old.size(), pci.pInitialData = old.data();
             if (vkCreatePipelineCache(dev.device, &pci, nullptr, &own) != VK_SUCCESS) own = VK_NULL_HANDLE;
             pack_build_cache = own;
         }
@@ -16938,8 +17053,9 @@ void precompile_warm(void (*progress)(size_t done, size_t total)) {
     if (pack::on()) {   // (PK1: the held parts and the index written, whether or not the run got to its end)
         const auto k0 = std::chrono::steady_clock::now();
         pack::save();
-        logf("vk: precompile: pipeline pack: %zu programs' parts made, %zu kept as they were, written in %.0f ms", packed_made.load(),
-             packed_kept.load(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - k0).count());
+        logf("vk: precompile: pipeline pack: %zu programs' parts made (%zu whose leaner code changed), %zu kept as they were, written in %.0f ms",
+             packed_made.load(), packed_changed.load(), packed_kept.load(),
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - k0).count());
     }
     static const bool prepare_only = env_on("LONGSHOT_PREPARE_ONLY");   // (a --prepare-shaders run: vk_main.cpp)
     if (all && !prepare_stopped()) {

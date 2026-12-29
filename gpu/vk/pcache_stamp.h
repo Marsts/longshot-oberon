@@ -60,10 +60,14 @@ struct Dropped { size_t files = 0; uint64_t bytes = 0; };
 
 /// The cache's files in dir go when they were made for another stamp than `stamp` (or for none: a folder from before the stamp
 /// file, whose files may hold any older translator's pipelines); the stamp file then says `stamp`. What went
-inline Dropped check(const std::string& dir, uint64_t stamp) {
+/// (2026-12-28, LK1) also: a stamp whose files stay too, most of their pipelines being this one's (each is found by its code)
+inline Dropped check(const std::string& dir, uint64_t stamp, uint64_t also = 0) {
     Dropped d;
     uint64_t kept = 0;
-    if (read(dir, &kept) && kept == stamp) return d;
+    if (read(dir, &kept)) {
+        if (kept == stamp) return d;
+        if (also && kept == also) return write(dir, stamp), d;
+    }
     // (nothing here may throw: it runs at every start. The range-for's ++ throws on an error, and path::string() throws on
     // Windows for a name the code page cannot hold, so the iterator is stepped by increment(ec) and such a name, never one of
     // ours, is passed over)

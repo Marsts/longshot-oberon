@@ -2,15 +2,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // NOT a console maker's file, and nothing in it comes from the game. Longshot's own BC7 encoder, compiled to
-// bc7_encoder_comp_spv.h by scripts/host_shaders.py (glslang, vulkan1.1).
+// bc7_encoder_comp_spv.h (glslang, vulkan1.1).
 //
-// BC7 (mode 6) encoder for the Vulkan back end's big ASTC textures (vk_texture.cpp).
+// BC7 encoder for the Vulkan back end's big ASTC textures (vk_texture.cpp): mode 6, and mode 5 where that comes closer.
 //
-// The same block a BC3 texture gets, at the same 16 bytes: the 4x4 texels are fitted along their
-// principal colour axis (a covariance power iteration), both endpoints are quantized to mode 6's
-// 7 bits plus a p-bit, and each texel takes the nearest of the 16 interpolants. It is the CPU
-// encoder of the WebGPU back end (gpu/render/rx_bc7.cpp, RX_ASTC_BC7) as a compute shader: BC7's
-// mode 6 keeps gradients and alpha far better than BC3 at the same 8 bits a texel.
+// Mode 6: the 4x4 texels are fitted along their principal colour axis (a covariance power iteration), both endpoints are
+// quantized to 7 bits plus a p-bit, and each texel takes the nearest of the 16 interpolants. BC7's mode 6 keeps gradients
+// and alpha far better than BC3 at the same 8 bits a texel.
+//
+// (Longshot Oberon, 2026-12-28, TQ1) Mode 5: the channel the one line of mode 6 serves worst gets ends and places of its own.
+// A normal map's or a mask map's channels each say something else, and on one line they bled into each other: 4 to 5 dB closer
+// to the ASTC on normal maps, 1.5 on masks and photographs, the same 16 bytes. And the work is a third of what it was: a texel's
+// nearest interpolant is where it falls on the line between the ends (they stand evenly on it), not the best of 16 tried.
+//
+// Alpha 0 and 255 stay exact where a block has them (base PS5, after HeyListen's issue 16: a transparent white block came out at
+// alpha 1/255, light rectangles around the HUD's sprites on dark scenes): the ends that are 0 or 255 take the p-bit that gives
+// it, and the texels at 0 or 255 those ends.
 //
 // Binding 0: the RGBA8 scratch (one layer per dispatch z).
 // Binding 1: the output buffer, 16 bytes a block, layer-major (as the copies into the image expect).
@@ -20,9 +27,9 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(binding = 0, rgba8) uniform image2DArray src;
-layout(binding = 1) buffer Out {
-    uint words[];
+layout(binding = 0, rgba8) uniform readonly image2DArray src;
+layout(binding = 1) writeonly buffer Out {
+    uvec4 blocks[];
 };
 
 layout(push_constant) uniform Push {
@@ -31,266 +38,296 @@ layout(push_constant) uniform Push {
     uint width;
     uint height;
     uint bc3;
-    uint out_offset;
+    uint out_offset;   // in 8-byte units, even
+    uint src_x;        // the level's place in the image (TP7)
+    uint src_y;
 } pc;
 
-const int kWeights[16] = {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
+vec4 px[16];   // (0 to 255)
 
-struct Fit {
-    int q[2][4];
-    int p[2];
-    int index[16];
-    int error;
+// The weight of interpolant k of 16, of 64
+float weight16(float k) { return floor(k * (64.0 / 15.0) + 0.5); }
+
+struct Line {
+    vec4 q0, q1;    // the ends' 7 bits
+    float p0, p1;   // and their p-bits
+    uvec2 places;   // each texel's interpolant, 4 bits
+    float error;
+    vec4 by_channel;
 };
 
-struct Quant {
-    int q[4];
-    int p;
-};
-
-// 7 bits plus the p-bit nearest to e[4] (0..255), the two candidates tried as the CPU encoder does.
-Quant quantize(const float e[4]) {
-    Quant out_q;
-    int best = 0x7fffffff;
-    // (base PS5, after HeyListen's issue 16) An end of alpha 0 or 255 is kept exactly: 7 bits and the p-bit give 0 only with
-    // p-bit 0 and 255 only with p-bit 1. The error alone chose the p-bit, so a transparent white block took p-bit 1 for its
-    // colour and came out at alpha 1/255: light rectangles around the HUD's sprites on dark scenes.
-    const int only = e[3] < 0.5 ? 0 : e[3] > 254.5 ? 1 : -1;
-    for (int pb = 0; pb < 2; ++pb) {
-        if (only >= 0 && pb != only) continue;
-        int err = 0;
-        int t[4];
-        for (int c = 0; c < 4; ++c) {
-            t[c] = clamp(int((e[c] - float(pb)) * 0.5 + 0.5), 0, 127);
-            const float d = e[c] - float(t[c] * 2 + pb);
-            err += int(d * d * 16.0);
-        }
-        if (err < best) {
-            best = err;
-            out_q.p = pb;
-            for (int c = 0; c < 4; ++c) out_q.q[c] = t[c];
-        }
-    }
-    return out_q;
+// 7 bits and the p-bit nearest to e. Alpha 0 is only had with p-bit 0, alpha 255 only with p-bit 1
+void quantize(vec4 e, out vec4 q, out float p) {
+    const vec4 a = clamp(floor(e * 0.5 + 0.5), 0.0, 127.0), b = clamp(floor(e * 0.5), 0.0, 127.0);
+    const vec4 da = e - a * 2.0, db = e - (b * 2.0 + 1.0);
+    const bool one = e.a < 0.5 ? false : e.a > 254.5 ? true : dot(db, db) < dot(da, da);
+    q = one ? b : a, p = one ? 1.0 : 0.0;
 }
 
-// Each texel's nearest of the 16 interpolants of the two endpoints.
-void choose_indices(const int px[16][4], inout Fit f) {
-    int pal[16][4];
-    for (int k = 0; k < 16; ++k) {
-        for (int c = 0; c < 4; ++c) {
-            const int a = f.q[0][c] * 2 + f.p[0];
-            const int b = f.q[1][c] * 2 + f.p[1];
-            pal[k][c] = ((64 - kWeights[k]) * a + kWeights[k] * b + 32) >> 6;
-        }
-    }
-    f.error = 0;
+Line place(vec4 e0, vec4 e1) {
+    Line f;
+    quantize(e0, f.q0, f.p0);
+    quantize(e1, f.q1, f.p1);
+    const vec4 a = f.q0 * 2.0 + f.p0, d = f.q1 * 2.0 + f.p1 - a;
+    const float l = dot(d, d);
+    const vec4 along = d * (l > 0.0 ? 15.0 / l : 0.0);
+    f.places = uvec2(0u), f.by_channel = vec4(0.0);
+    const float b3 = a.a + d.a;
     for (int i = 0; i < 16; ++i) {
-        int best = 0;
-        int best_err = 0x7fffffff;
-        for (int k = 0; k < 16; ++k) {
-            int e = 0;
-            for (int c = 0; c < 4; ++c) {
-                const int d = px[i][c] - pal[k][c];
-                e += d * d;
-            }
-            // (base PS5) A texel of alpha 0 or 255 takes an interpolant of exactly that alpha where the block has one: its
-            // colour is still matched, since some textures keep data in the colour of their transparent texels
-            if ((px[i][3] == 0 || px[i][3] == 255) && pal[k][3] != px[i][3]) e += 1 << 24;
-            if (e < best_err) {
-                best_err = e;
-                best = k;
-            }
-        }
-        f.index[i] = best;
-        f.error += best_err;
+        const vec4 r = px[i] - a;
+        float k = clamp(floor(dot(r, along) + 0.5), 0.0, 15.0);
+        // (a texel of alpha 0 or 255 takes the end of exactly that alpha, where the ends' alphas differ and one has it)
+        if (d.a != 0.0 && (px[i].a == 0.0 || px[i].a == 255.0)) k = px[i].a == a.a ? 0.0 : px[i].a == b3 ? 15.0 : k;
+        const vec4 e = px[i] - floor(a + d * weight16(k) / 64.0 + 0.5);
+        f.by_channel += e * e;
+        if (i < 8) f.places.x |= uint(k) << (4 * i);
+        else f.places.y |= uint(k) << (4 * (i - 8));
     }
-}
-
-// The ends' alpha put on the block's own alpha 0 and 255 where it has them, and on its alpha where that is one value
-// (lo, hi: the least and the greatest alpha of the block's texels).
-void snap_alpha(inout float a[4], inout float b[4], int lo, int hi) {
-    if (lo == hi) {
-        a[3] = float(lo);
-        b[3] = float(lo);
-        return;
-    }
-    if (lo == 0) {
-        if (a[3] <= b[3]) a[3] = 0.0;
-        else b[3] = 0.0;
-    }
-    if (hi == 255) {
-        if (a[3] > b[3]) a[3] = 255.0;
-        else b[3] = 255.0;
-    }
-}
-
-Fit fit_endpoints(const int px[16][4], const float e0[4], const float e1[4]) {
-    Fit f;
-    const Quant q0 = quantize(e0);
-    const Quant q1 = quantize(e1);
-    for (int c = 0; c < 4; ++c) {
-        f.q[0][c] = q0.q[c];
-        f.q[1][c] = q1.q[c];
-    }
-    f.p[0] = q0.p;
-    f.p[1] = q1.p;
-    choose_indices(px, f);
+    f.error = dot(f.by_channel, vec4(1.0, 1.0, 1.0, 2.0));   // (alpha twice: a cut-out's edge is its alpha)
     return f;
 }
 
-// The block's 128 bits, little-endian as the image's blocks are: mode 6, 7-bit endpoints with
-// their p-bits, then one 3-bit index (that the mode shares with a 4-bit one) and 15 4-bit indices.
-void put(inout uint w[4], inout int pos, uint v, int n) {
-    for (int i = 0; i < n; ++i) {
-        if (((v >> i) & 1u) != 0u) {
-            const int p = pos + i;
-            w[p >> 5] |= 1u << (p & 31);
-        }
+// The ends' alpha put on the block's own alpha 0 and 255 where it has them, and on its alpha where that is one value
+void snap_alpha(inout vec4 a, inout vec4 b, float lo, float hi) {
+    if (lo == hi) {
+        a.a = lo, b.a = lo;
+        return;
     }
-    pos += n;
+    if (lo == 0.0) {
+        if (a.a <= b.a) a.a = 0.0;
+        else b.a = 0.0;
+    }
+    if (hi == 255.0) {
+        if (a.a > b.a) a.a = 255.0;
+        else b.a = 255.0;
+    }
 }
 
-uvec4 encode_block(const int px[16][4]) {
-    float mean[4] = {0.0, 0.0, 0.0, 0.0};
-    for (int i = 0; i < 16; ++i)
-        for (int c = 0; c < 4; ++c) mean[c] += float(px[i][c]);
-    for (int c = 0; c < 4; ++c) mean[c] *= 1.0 / 16.0;
+// The covariance matrix's axis, by a few steps from its longest row
+vec4 axis_of(mat4 m) {
+    const vec4 d = vec4(m[0][0], m[1][1], m[2][2], m[3][3]);
+    vec4 v = d.y >= d.x && d.y >= d.z && d.y >= d.w ? m[1] : d.x >= d.z && d.x >= d.w ? m[0] : d.z >= d.w ? m[2] : m[3];
+    for (int i = 0; i < 5; ++i) {
+        const vec4 n = vec4(dot(m[0], v), dot(m[1], v), dot(m[2], v), dot(m[3], v));
+        const vec4 s = abs(n);
+        const float g = max(max(s.x, s.y), max(s.z, s.w));
+        if (g > 1e-6) v = n / g;
+    }
+    return v;
+}
 
-    float cov[4][4];
-    for (int a0 = 0; a0 < 4; ++a0)
-        for (int b0 = 0; b0 < 4; ++b0) cov[a0][b0] = 0.0;
-    for (int i = 0; i < 16; ++i) {
-        float d[4];
-        for (int c = 0; c < 4; ++c) d[c] = float(px[i][c]) - mean[c];
-        for (int a = 0; a < 4; ++a)
-            for (int b = 0; b < 4; ++b) cov[a][b] += d[a] * d[b];
-    }
-    float axis[4] = {cov[0][0], cov[1][1], cov[2][2], cov[3][3]};
-    bool restarted = false;
-    for (int it = 0; it < 8; ++it) {
-        float n[4] = {0.0, 0.0, 0.0, 0.0};
-        for (int a = 0; a < 4; ++a)
-            for (int b = 0; b < 4; ++b) n[a] += cov[a][b] * axis[b];
-        float m = 0.0;
-        for (int a = 0; a < 4; ++a) m = max(m, abs(n[a]));
-        if (m < 1e-6) {
-            // (the diagonal can be exactly orthogonal to the principal axis: R and G anticorrelated with equal
-            // variance, B and A constant. Restart once from the covariance row with the largest norm.)
-            if (restarted) break;
-            int row = 0;
-            float best = 0.0;
-            for (int a = 0; a < 4; ++a) {
-                float l = 0.0;
-                for (int b = 0; b < 4; ++b) l += cov[a][b] * cov[a][b];
-                if (l > best) best = l, row = a;
-            }
-            if (best < 1e-12) break;
-            for (int a = 0; a < 4; ++a) axis[a] = cov[row][a];
-            restarted = true;
-            continue;
-        }
-        for (int a = 0; a < 4; ++a) axis[a] = n[a] / m;
-    }
-    float len = 0.0;
-    for (int c = 0; c < 4; ++c) len += axis[c] * axis[c];
-    len = sqrt(len);
-    float tmin = 0.0, tmax = 0.0;
-    if (len > 1e-6) {
-        for (int c = 0; c < 4; ++c) axis[c] /= len;
-        tmin = 1e30;
-        tmax = -1e30;
-        for (int i = 0; i < 16; ++i) {
-            float t = 0.0;
-            for (int c = 0; c < 4; ++c) t += (float(px[i][c]) - mean[c]) * axis[c];
-            tmin = min(tmin, t);
-            tmax = max(tmax, t);
-        }
-    }
-    float e0[4], e1[4];
-    for (int c = 0; c < 4; ++c) {
-        e0[c] = clamp(mean[c] + axis[c] * tmin, 0.0, 255.0);
-        e1[c] = clamp(mean[c] + axis[c] * tmax, 0.0, 255.0);
-    }
-    int alpha_lo = 255, alpha_hi = 0;
-    for (int i = 0; i < 16; ++i) {
-        alpha_lo = min(alpha_lo, px[i][3]);
-        alpha_hi = max(alpha_hi, px[i][3]);
-    }
-    snap_alpha(e0, e1, alpha_lo, alpha_hi);
-    Fit best = fit_endpoints(px, e0, e1);
-    if (best.error > 64) {
-        float aa = 0.0, ab = 0.0, bb = 0.0;
-        float ax[4] = {0.0, 0.0, 0.0, 0.0}, bx[4] = {0.0, 0.0, 0.0, 0.0};
-        for (int i = 0; i < 16; ++i) {
-            const float b = float(kWeights[best.index[i]]) / 64.0;
-            const float a = 1.0 - b;
-            aa += a * a;
-            ab += a * b;
-            bb += b * b;
-            for (int c = 0; c < 4; ++c) {
-                ax[c] += a * float(px[i][c]);
-                bx[c] += b * float(px[i][c]);
-            }
-        }
-        const float det = aa * bb - ab * ab;
-        if (abs(det) > 1e-6) {
-            float r0[4], r1[4];
-            for (int c = 0; c < 4; ++c) {
-                r0[c] = clamp((bb * ax[c] - ab * bx[c]) / det, 0.0, 255.0);
-                r1[c] = clamp((aa * bx[c] - ab * ax[c]) / det, 0.0, 255.0);
-            }
-            snap_alpha(r0, r1, alpha_lo, alpha_hi);
-            const Fit refit = fit_endpoints(px, r0, r1);
-            if (refit.error < best.error) best = refit;
-        }
-    }
-    // Mode 6's first index is 3 bits: an index 8 or above there reads as the other endpoint first.
-    if ((best.index[0] & 8) != 0) {
-        int tq[4];
-        for (int c = 0; c < 4; ++c) {
-            tq[c] = best.q[0][c];
-            best.q[0][c] = best.q[1][c];
-            best.q[1][c] = tq[c];
-        }
-        const int tp = best.p[0];
-        best.p[0] = best.p[1];
-        best.p[1] = tp;
-        for (int i = 0; i < 16; ++i) best.index[i] = 15 - best.index[i];
-    }
+struct Apart {
+    vec3 q0, q1;    // the colour ends, 7 bits
+    float a0, a1;   // the channel apart: its ends, 8 bits
+    uint places, apart;   // 2 bits a texel, each
+    float error;
+};
+float weight4(float k) { return k == 1.0 ? 21.0 : k == 2.0 ? 43.0 : k * (64.0 / 3.0); }
+vec3 widen7(vec3 q) { return q * 2.0 + floor(q / 64.0); }
 
-    uint w[4] = {0u, 0u, 0u, 0u};
-    int pos = 0;
-    put(w, pos, 1u << 6, 7);
-    for (int c = 0; c < 4; ++c) {
-        put(w, pos, uint(best.q[0][c]), 7);
-        put(w, pos, uint(best.q[1][c]), 7);
+float place_colour(vec3 t[16], vec3 e0, vec3 e1, inout Apart f, float before) {
+    const vec3 q0 = floor(clamp(e0, 0.0, 255.0) * (127.0 / 255.0) + 0.5), q1 = floor(clamp(e1, 0.0, 255.0) * (127.0 / 255.0) + 0.5);
+    const vec3 a = widen7(q0), d = widen7(q1) - a;
+    const float l = dot(d, d);
+    const vec3 along = d * (l > 0.0 ? 3.0 / l : 0.0);
+    uint places = 0u;
+    float error = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        const float k = clamp(floor(dot(t[i] - a, along) + 0.5), 0.0, 3.0);
+        const vec3 e = t[i] - floor(a + d * weight4(k) / 64.0 + 0.5);
+        error += dot(e, e);
+        places |= uint(k) << (2 * i);
     }
-    put(w, pos, uint(best.p[0]), 1);
-    put(w, pos, uint(best.p[1]), 1);
-    put(w, pos, uint(best.index[0]), 3);
-    for (int i = 1; i < 16; ++i) put(w, pos, uint(best.index[i]), 4);
-    return uvec4(w[0], w[1], w[2], w[3]);
+    if (error >= before) return before;
+    f.q0 = q0, f.q1 = q1, f.places = places;
+    return error;
+}
+float place_apart(float t[16], float e0, float e1, inout Apart f, float before) {
+    const float a = floor(clamp(e0, 0.0, 255.0) + 0.5), b = floor(clamp(e1, 0.0, 255.0) + 0.5), d = b - a;
+    const float along = d != 0.0 ? 3.0 / d : 0.0;
+    uint places = 0u;
+    float error = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        const float k = clamp(floor((t[i] - a) * along + 0.5), 0.0, 3.0);
+        const float e = t[i] - floor(a + d * weight4(k) / 64.0 + 0.5);
+        error += e * e;
+        places |= uint(k) << (2 * i);
+    }
+    if (error >= before) return before;
+    f.a0 = a, f.a1 = b, f.apart = places;
+    return error;
+}
+// What the texels' weights say of the ends that would serve them best: aa, ab, bb of the least squares, 1 / the determinant
+vec4 squares(uint places) {
+    vec3 s = vec3(0.0);
+    for (int i = 0; i < 16; ++i) {
+        const float b = weight4(float((places >> (2 * i)) & 3u)) / 64.0, a = 1.0 - b;
+        s += vec3(a * a, a * b, b * b);
+    }
+    const float det = s.x * s.z - s.y * s.y;
+    return vec4(s, abs(det) > 1e-4 ? 1.0 / det : 0.0);
+}
+
+// Mode 5 with channel c (3: alpha itself) apart
+Apart apart_fit(int c, float lo_alpha, float hi_alpha) {
+    vec3 t[16];
+    float u[16];
+    vec3 mean = vec3(0.0);
+    float lo = 255.0, hi = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        const vec4 v = px[i];
+        t[i] = vec3(c == 0 ? v.a : v.r, c == 1 ? v.a : v.g, c == 2 ? v.a : v.b);
+        u[i] = c == 0 ? v.r : c == 1 ? v.g : c == 2 ? v.b : v.a;
+        mean += t[i];
+        lo = min(lo, u[i]), hi = max(hi, u[i]);
+    }
+    mean /= 16.0;
+    Apart f;
+    f.q0 = f.q1 = vec3(0.0), f.a0 = lo, f.a1 = hi, f.places = f.apart = 0u;
+    float eu = place_apart(u, lo, hi, f, 1e30);
+    if (eu > 8.0 && !(c == 3 && (lo == 0.0 || hi == 255.0))) {   // (alpha 0 and 255: the ends as they are)
+        const vec4 s = squares(f.apart);
+        if (s.w != 0.0) {
+            float x = 0.0, y = 0.0;
+            for (int i = 0; i < 16; ++i) {
+                const float b = weight4(float((f.apart >> (2 * i)) & 3u)) / 64.0;
+                x += (1.0 - b) * u[i], y += b * u[i];
+            }
+            eu = place_apart(u, (s.z * x - s.y * y) * s.w, (s.x * y - s.y * x) * s.w, f, eu);
+        }
+    }
+    vec3 diagonal = vec3(0.0), other = vec3(0.0);
+    for (int i = 0; i < 16; ++i) {
+        const vec3 d = t[i] - mean;
+        diagonal += d * d, other += d * d.gbr;
+    }
+    const vec3 r0 = vec3(diagonal.r, other.r, other.b), r1 = vec3(other.r, diagonal.g, other.g), r2 = vec3(other.b, other.g, diagonal.b);
+    vec3 axis = diagonal.g >= diagonal.r && diagonal.g >= diagonal.b ? r1 : diagonal.r >= diagonal.b ? r0 : r2;
+    for (int i = 0; i < 4; ++i) {
+        const vec3 n = vec3(dot(r0, axis), dot(r1, axis), dot(r2, axis));
+        const float g = max(abs(n.r), max(abs(n.g), abs(n.b)));
+        if (g > 1e-6) axis = n / g;
+    }
+    const float l = dot(axis, axis);
+    float t0 = 0.0, t1 = 0.0;
+    if (l > 1e-9) {
+        t0 = 1e30, t1 = -1e30;
+        for (int i = 0; i < 16; ++i) {
+            const float k = dot(t[i] - mean, axis) / l;
+            t0 = min(t0, k), t1 = max(t1, k);
+        }
+    }
+    float et = place_colour(t, mean + axis * t0, mean + axis * t1, f, 1e30);
+    for (int r = 0; r < 2 && et > 8.0; ++r) {
+        const vec4 s = squares(f.places);
+        if (s.w == 0.0) break;
+        vec3 x = vec3(0.0), y = vec3(0.0);
+        for (int i = 0; i < 16; ++i) {
+            const float b = weight4(float((f.places >> (2 * i)) & 3u)) / 64.0;
+            x += (1.0 - b) * t[i], y += b * t[i];
+        }
+        const float was = et;
+        et = place_colour(t, (s.z * x - s.y * y) * s.w, (s.x * y - s.y * x) * s.w, f, et);
+        if (et >= was) break;
+    }
+    f.error = (c == 3 ? 2.0 : 1.0) * eu + et;
+    return f;
+}
+
+uvec4 pack6(Line f) {
+    uvec4 a = uvec4(f.q0), b = uvec4(f.q1);
+    uint p0 = uint(f.p0), p1 = uint(f.p1);
+    uvec2 k = f.places;
+    if ((k.x & 8u) != 0u) {   // (the first texel's interpolant has 3 bits: an 8 or above there reads as the other end first)
+        const uvec4 t = a;
+        a = b, b = t;
+        const uint q = p0;
+        p0 = p1, p1 = q;
+        k = ~k;
+    }
+    // bits 0 to 6 the mode, then r0 r1 g0 g1 b0 b1 a0 a1 of 7 bits each, the p-bits at 63 and 64, 3 bits, 15 times 4 bits
+    uvec4 w;
+    w.x = 0x40u | a.r << 7 | b.r << 14 | a.g << 21 | b.g << 28;
+    w.y = b.g >> 4 | a.b << 3 | b.b << 10 | a.a << 17 | b.a << 24 | p0 << 31;
+    w.z = p1 | (k.x & 7u) << 1 | (k.x >> 4) << 4;
+    w.w = k.y;
+    return w;
+}
+uvec4 pack5(Apart f, int c) {
+    uvec3 a = uvec3(f.q0), b = uvec3(f.q1);
+    uint a0 = uint(f.a0), a1 = uint(f.a1), k = f.places, u = f.apart;
+    if ((k & 2u) != 0u) {
+        const uvec3 t = a;
+        a = b, b = t, k = ~k;
+    }
+    if ((u & 2u) != 0u) {
+        const uint t = a0;
+        a0 = a1, a1 = t, u = ~u;
+    }
+    const uint turn = c == 3 ? 0u : uint(c) + 1u;
+    // bits 0 to 5 the mode, 6 and 7 which channel, r0 r1 g0 g1 b0 b1 of 7 bits, a0 a1 of 8, 1 bit and 15 times 2 bits of colour's, and as many of the other's
+    const uint k31 = (k & 1u) | (k >> 2) << 1, u31 = (u & 1u) | (u >> 2) << 1;
+    uvec4 w;
+    w.x = 0x20u | turn << 6 | a.r << 8 | b.r << 15 | a.g << 22 | b.g << 29;
+    w.y = b.g >> 3 | a.b << 4 | b.b << 11 | a0 << 18 | a1 << 26;
+    w.z = a1 >> 6 | k31 << 2;
+    w.w = k31 >> 30 | u31 << 1;
+    return w;
 }
 
 void main() {
     const uvec3 gid = gl_GlobalInvocationID;
     if (gid.x >= pc.blocks_x || gid.y >= pc.blocks_y) return;
-
-    int px[16][4];
-    for (int y = 0; y < 4; ++y) {
-        const int sy = min(int(gid.y) * 4 + y, int(pc.height) - 1);
-        for (int x = 0; x < 4; ++x) {
-            const int sx = min(int(gid.x) * 4 + x, int(pc.width) - 1);
-            const vec4 p = imageLoad(src, ivec3(sx, sy, int(gid.z)));
-            for (int c = 0; c < 4; ++c) px[y * 4 + x][c] = int(clamp(p[c] * 255.0 + 0.5, 0.0, 255.0));
+    vec4 mean = vec4(0.0);
+    float lo = 255.0, hi = 0.0;
+    const ivec2 base = ivec2(gid.xy) * 4, last = ivec2(pc.width, pc.height) - 1, at = ivec2(pc.src_x, pc.src_y);
+    for (int i = 0; i < 16; ++i) {
+        px[i] = floor(imageLoad(src, ivec3(at + min(base + ivec2(i & 3, i >> 2), last), int(gid.z))) * 255.0 + 0.5);
+        mean += px[i];
+        lo = min(lo, px[i].a), hi = max(hi, px[i].a);
+    }
+    mean /= 16.0;
+    mat4 m = mat4(0.0);
+    for (int i = 0; i < 16; ++i) {
+        const vec4 d = px[i] - mean;
+        m[0] += d * d.x, m[1] += d * d.y, m[2] += d * d.z, m[3] += d * d.w;
+    }
+    const vec4 axis = axis_of(m);
+    const float l = dot(axis, axis);
+    float t0 = 0.0, t1 = 0.0;
+    if (l > 1e-9) {
+        t0 = 1e30, t1 = -1e30;
+        for (int i = 0; i < 16; ++i) {
+            const float t = dot(px[i] - mean, axis) / l;
+            t0 = min(t0, t), t1 = max(t1, t);
         }
     }
-
-    const uvec4 w = encode_block(px);
-    const uint base = (pc.out_offset >> 2) + ((gid.z * pc.blocks_y + gid.y) * pc.blocks_x + gid.x) * 4u;
-    words[base + 0u] = w.x;
-    words[base + 1u] = w.y;
-    words[base + 2u] = w.z;
-    words[base + 3u] = w.w;
+    vec4 e0 = clamp(mean + axis * t0, 0.0, 255.0), e1 = clamp(mean + axis * t1, 0.0, 255.0);
+    snap_alpha(e0, e1, lo, hi);
+    Line best = place(e0, e1);
+    if (best.error > 64.0) {
+        float aa = 0.0, ab = 0.0, bb = 0.0;
+        vec4 x = vec4(0.0), y = vec4(0.0);
+        for (int i = 0; i < 16; ++i) {
+            const float b = weight16(float(((i < 8 ? best.places.x : best.places.y) >> (4 * (i & 7))) & 15u)) / 64.0, a = 1.0 - b;
+            aa += a * a, ab += a * b, bb += b * b;
+            x += a * px[i], y += b * px[i];
+        }
+        const float det = aa * bb - ab * ab;
+        if (abs(det) > 1e-6) {
+            vec4 r0 = clamp((bb * x - ab * y) / det, 0.0, 255.0), r1 = clamp((aa * y - ab * x) / det, 0.0, 255.0);
+            snap_alpha(r0, r1, lo, hi);
+            const Line again = place(r0, r1);
+            if (again.error < best.error) best = again;
+        }
+    }
+    uvec4 w = pack6(best);
+    if (best.error > 48.0) {
+        // (the channel that lost the most; where alpha is not one value it is alpha, so that its 0 and 255 stay)
+        const vec4 e = best.by_channel;
+        const int c = lo != hi ? 3 : e.r >= e.g && e.r >= e.b ? 0 : e.g >= e.b ? 1 : 2;
+        const Apart f = apart_fit(c, lo, hi);
+        if (f.error < best.error) w = pack5(f, c);
+    }
+    blocks[(pc.out_offset >> 1) + (gid.z * pc.blocks_y + gid.y) * pc.blocks_x + gid.x] = w;
 }

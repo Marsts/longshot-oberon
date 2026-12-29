@@ -37,6 +37,8 @@ UNIFORM(7) uint native_tiling;
 UNIFORM(8) uint blocks_x;
 UNIFORM(9) uint blocks_y;
 UNIFORM(10) uint srgb;
+UNIFORM(11) uint dst_x;   // (Longshot Oberon, TP7: the level's place in the image, several levels being decoded into one)
+UNIFORM(12) uint dst_y;
 END_PUSH_CONSTANTS
 
 layout(binding = BINDING_INPUT_BUFFER, std430) readonly restrict buffer InputBufferU32 {
@@ -1222,7 +1224,7 @@ void main() {
     offset += (pos.x >> GOB_SIZE_X_SHIFT) << x_shift;
     offset += swizzle;
 
-    const ivec3 coord = ivec3(gl_GlobalInvocationID * uvec3(block_dims, 1u));
+    const ivec3 coord = ivec3(gl_GlobalInvocationID * uvec3(block_dims, 1u) + uvec3(dst_x, dst_y, 0u));
     image_extent = imageSize(dest_image);
     if (any(greaterThanEqual(coord, image_extent))) {
         return;

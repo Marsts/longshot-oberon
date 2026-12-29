@@ -12,7 +12,9 @@
 #include <vector>
 
 #include "reactive_policy.h"
+#include "upscaler_rows.h"
 #include "vk_draw.h"   // (descriptors_disturbed)
+#include "vk_fsr3.h"   // (fsr3_wanted)
 #include "vk_menu.h"   // (opts.reactive live toggle)
 #include "vk_texture.h"
 #include "vk_temporal.h"
@@ -273,6 +275,11 @@ bool wanted() {
         return ok;
     }();
     if (!cap || !opts.reactive) return false;
+#ifdef __PROSPERO__
+    // (2026-12-28, F4L1) Read by FSR 3.1 alone. With FSR 4, or with no upscaler, each see-through run's copy of the scene, its two waits of the GPU and the
+    // mask's pass were for nothing: 0.6 to 0.8 ms of a frame (turbo11.log, the pass timing)
+    if (!fsr3_wanted() && temporal_mode() != upscaler_rows::FSR3) return false;
+#endif
     static std::atomic<bool> said{false};
     if (!said.exchange(true, std::memory_order_relaxed))
         logf("vk: reactive mask: on (per-run accumulate: masks 3D transparent runs while excluding opaque & screen-space fog)");

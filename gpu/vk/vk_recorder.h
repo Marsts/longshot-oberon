@@ -485,7 +485,7 @@ struct Recorder {
     std::atomic<uint64_t> packets{0}, busy_ns{0}, starts{0}, direct{0};   // (direct: packets that did not fit, made directly)
     // (batches: publications; parts_run: parts ended and submitted; frames: presents (note_frame); prod_*: the waits of the replay
     // lock's holder, apart from other threads'; escapes: waits given up under a queue lock, the recorder waiting for it)
-    std::atomic<uint64_t> batches{0}, parts_run{0}, frames{0}, prod_n{0}, prod_ns{0}, escapes{0};
+    std::atomic<uint64_t> batches{0}, parts_run{0}, frames{0}, prod_n{0}, prod_ns{0}, prod_ns_all{0}, escapes{0};
     // (parts, the recorder's own time: in parts' packets (their ends, the queue's lock, their submit or hold), of it blocked on the
     // queue's lock (held by another: a present, a flush), how often, and the longest; lock_t0: the block under way)
     std::atomic<uint64_t> part_ns{0}, part_max{0}, lock_ns{0}, lock_n{0}, lock_max{0};
@@ -556,7 +556,7 @@ struct Recorder {
     bool idle_at(uint64_t target) const { return R.load(std::memory_order_acquire) >= target; }
     void note_wait(Bound k, uint64_t ns, bool producer) {   // (a wait's count, time and longest, for the stats line)
         wait_n[k].fetch_add(1, std::memory_order_relaxed), wait_ns[k].fetch_add(ns, std::memory_order_relaxed);
-        if (producer) prod_n.fetch_add(1, std::memory_order_relaxed), prod_ns.fetch_add(ns, std::memory_order_relaxed);
+        if (producer) prod_n.fetch_add(1, std::memory_order_relaxed), prod_ns.fetch_add(ns, std::memory_order_relaxed), prod_ns_all.fetch_add(ns, std::memory_order_relaxed);
         uint64_t m = wait_max[k].load(std::memory_order_relaxed);
         while (ns > m && !wait_max[k].compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
     }
@@ -742,6 +742,8 @@ struct Recorder {
 /// ring is commands never to be submitted; it writes nothing else). stop() is the explicit teardown (vkDestroyDevice's boundary).
 /// tests/test_recorder_sync.py: recorder_exit_test.cpp
 inline Recorder& g_rec = *new Recorder;
+/// (FL2) what the render thread has waited for the recorder since the start (the stats line's count begins anew at each)
+inline int64_t waited_ns() { return (int64_t)g_rec.prod_ns_all.load(std::memory_order_relaxed); }
 
 inline bool Recorder::start() {   // (the producer, its first packet)
     std::lock_guard lk(life_mu);
